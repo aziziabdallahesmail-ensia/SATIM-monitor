@@ -7,6 +7,8 @@ from pathlib import Path
 from .anomaly_results import explanation_from_facts
 from .anomaly_typing import signal_type, type_incidents
 from .detection_inputs import json_safe
+from .ml.pipeline.export_activity import build as build_activity
+from .ml.pipeline.export_insights import build_model_lab, build_xai
 
 
 def evaluate(inputs, run_id):
@@ -43,6 +45,15 @@ def evaluate(inputs, run_id):
             "engine_signal": ep["signal"],
             "days": int(ep["days"]),
             "merchant_category": peak.merchant_category,
+            "impact_dzd": round(
+                sum(
+                    result.facts[(ep["merchant_id"], day)].get("impact_dzd") or 0
+                    for day in days.date_str
+                ),
+                0,
+            ),
+            "owner": facts.get("owner"),
+            "headline": (facts.get("text_en") or {}).get("headline"),
             "source_split": source_split,
             "run_id": run_id,
             "cutoff": lineage["cutoff"],
@@ -50,6 +61,14 @@ def evaluate(inputs, run_id):
         explanation = explanation_from_facts(facts, peak, peak.date_str)
         episodes.append({"payload": payload, "explanation": explanation, "facts": facts})
     daily = result.daily.copy()
+    if_explainer = result.models.get("if_explainer")
+    alpha = result.meta["alpha"]
+    lab = build_model_lab(daily, alpha, if_explainer)
+    xai = build_xai(daily, alpha, if_explainer)
+    # The engine's internal test split also denotes runtime data after training.
+    daily["source_split"] = (
+        daily.split.replace({"test": "live"}) if inputs is not None else daily.split
+    )
     daily["episode_id"] = daily.episode_id.map(
         lambda value: f"{run_id}:{value}" if isinstance(value, str) else None
     )
@@ -58,7 +77,15 @@ def evaluate(inputs, run_id):
             "days": daily.to_dict("records"),
             "episodes": episodes,
             "meta": result.meta,
-            "systemic": result.systemic,
+            "insights": {
+                "systemic": result.systemic,
+                "facts": {
+                    f"{merchant}|{day}": fact for (merchant, day), fact in result.facts.items()
+                },
+                "activity": build_activity(result.tx),
+                "model_lab": lab,
+                "xai": xai,
+            },
         }
     )
 

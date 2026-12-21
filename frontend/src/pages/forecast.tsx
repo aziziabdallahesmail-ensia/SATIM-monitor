@@ -17,7 +17,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { ApiError } from "@/lib/api"
 import { useApi } from "@/lib/auth"
 import { useUrlState } from "@/lib/filters"
-import { fmtInt } from "@/lib/format"
+import { fmtDateTime, fmtInt } from "@/lib/format"
 import type { ActivityFilters, ForecastData, ForecastDriver, ForecastPoint, ForecastTarget } from "@/lib/types"
 import { cn } from "cn"
 
@@ -166,7 +166,7 @@ export function ForecastPage() {
     <>
       <PageHeader
         title="Forecast · next 7 days"
-        description="What activity to expect in the coming week, so you can plan ahead and spot early when a day looks unusual."
+        description={d?.generated_at ? `Generated ${fmtDateTime(d.generated_at)} from completed merchant-days.` : "Expected payment activity for the next seven days."}
         actions={
           <>
             <ToggleGroup variant="outline" size="sm" spacing={0} value={[target]} onValueChange={(v) => v[0] && setTarget(v[0] as ForecastTarget)} aria-label="Measure">

@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from . import anomaly_results
+from . import anomaly_results, live_results
 from .ml import config as ml_config
 
 TARGETS = {"n_tx": "transactions", "amt_acc": "accepted value (DZD)"}
@@ -46,11 +46,21 @@ def _read_json(path: str, _mtime: int):
 
 
 def _json(name: str):
+    live = live_results.current.get()
+    if live and name == anomaly_results.INCIDENTS_FILE:
+        return live.insight("systemic")
     path = _artifacts() / name
     return _read_json(str(path), _mtime(path))
 
 
 def _insight(name: str):
+    live = live_results.current.get()
+    if live:
+        kind = name.removesuffix(".json")
+        if kind.startswith("forecast_"):
+            record = live.forecast_record(kind.removeprefix("forecast_"))
+            return record["payload"] if record else None
+        return live.insight(kind)
     return _json(f"insights/{name}")
 
 
@@ -62,6 +72,8 @@ def _read_scores(path: str, _mtime: int) -> pd.DataFrame:
 
 
 def scores() -> pd.DataFrame:
+    if live := live_results.current.get():
+        return live.scores
     path = _artifacts() / anomaly_results.SCORES_FILE
     if not path.is_file():
         raise anomaly_results.ResultsUnavailable(str(path))
@@ -88,10 +100,21 @@ def _facts_for(_mtime: int) -> dict:
 
 
 def facts() -> dict:
+    if live := live_results.current.get():
+        return live.facts
     return _facts_for(_mtime(_artifacts() / anomaly_results.SCORES_FILE))
 
 
 def meta() -> dict:
+    if live := live_results.current.get():
+        lab = live.insight("model_lab") or {}
+        return {
+            "built_at": live.run["completed_at"] if live.run else None,
+            "source": "database",
+            "shap_available": bool(lab.get("shap_available")),
+            "forecast_targets": [t for t in ("n_tx", "amt_acc") if live.forecast_record(t)],
+            "xai_available": live.insight("xai") is not None,
+        }
     data = _insight("meta.json") or {}
     return {
         "built_at": data.get("built_at"),
@@ -115,6 +138,36 @@ def anomaly_xai(
     engine run, so when the caller passes the anomaly's merchant and period the days are
     looked up by merchant and date; otherwise by the stored run's episode id (EP-....).
     """
+    if live := live_results.current.get():
+        match = live.episodes.get(anomaly_id)
+        if match is None:
+            return None
+        xai = live.insight("xai")
+        if xai is None:
+            raise InsightUnavailable("Detailed explanations are pending for this detection run.")
+        lab = live.insight("model_lab") or {}
+        merchant = match["payload"]["merchant_id"]
+        days = live.scores[live.scores.episode_id == anomaly_id].sort_values("date_str")
+        peak = days.loc[days.anomaly_score.idxmax(), "date_str"] if len(days) else None
+        return {
+            "anomaly_id": anomaly_id,
+            "merchant_id": merchant,
+            "peak_date": peak,
+            "thresholds": lab.get("thresholds"),
+            "shap_available": lab.get("shap_available", False),
+            "days": [
+                {
+                    "date": row.date_str,
+                    "engine_score": _num(row.anomaly_score, 1),
+                    "engine_signal": row.signal,
+                    "official_type": match["payload"]["anomaly_type"],
+                    "criticality": str(row.criticality).lower(),
+                    "flag_reason": getattr(row, "flag_reason", None),
+                    "xai": xai.get(f"{merchant}|{row.date_str}"),
+                }
+                for row in days.itertuples()
+            ],
+        }
     xai = _insight("xai.json")
     if xai is None:
         raise InsightUnavailable(
@@ -200,7 +253,17 @@ def root_cause(
     end: date | None = None,
 ) -> dict | None:
     """Business-level explanation of an anomaly episode (TreeSHAP of the root-cause explainer)."""
+    live = live_results.current.get()
+    if live:
+        if anomaly_id not in live.episodes:
+            return None
+        # Resolve the episode against its own run, even after a newer run completes.
+        merchant_id = start = end = None
     rc = _rootcause()
+    if live and rc and rc.get("unavailable"):
+        raise InsightUnavailable("Root-cause analysis needs at least five scored merchants.")
+    if rc is None and live:
+        raise InsightUnavailable("Root-cause analysis is pending for this detection run.")
     if rc is None:
         raise InsightUnavailable(
             "Root-cause explanations are produced by `python -m "
@@ -246,12 +309,16 @@ def _bounds() -> tuple[str, str]:
 def triage(as_of: date | None = None) -> dict:
     from .ml.extensions.triage import PRIORITY_WEIGHTS, build_incidents
 
+    if scores().empty and live_results.current.get():
+        raise InsightUnavailable("Waiting for the first completed detection run.")
     first, last = _bounds()
     day = min(max(as_of.isoformat(), first), last) if as_of else last
     systemic = _json(anomaly_results.INCIDENTS_FILE) or []
     incidents = build_incidents(scores(), facts(), systemic, pd.Timestamp(day))
     for inc in incidents:
-        inc["official_type"] = anomaly_results.SIGNAL_TO_TYPE.get(inc["signal"], "ATYPICAL_SURGE")
+        inc["official_type"] = _incident_type(
+            next(iter(inc.get("episodes") or []), ""), inc["signal"]
+        )
         inc["anomaly_ids"] = inc.get("episodes", [])
         for key in ("peak_score", "mean_evidence", "impact_dzd"):
             inc[key] = _num(inc.get(key))
@@ -327,6 +394,13 @@ def _period(rows: pd.DataFrame) -> dict:
 
 def _incident_type(episode_id: str, signal: str) -> str:
     """Predicted type of a served incident; the signal's type if the incident is unknown."""
+    if live := live_results.current.get():
+        entry = live.episodes.get(episode_id)
+        return (
+            entry["payload"]["anomaly_type"]
+            if entry
+            else anomaly_results.SIGNAL_TO_TYPE.get(signal, "ATYPICAL_SURGE")
+        )
     try:
         typed = anomaly_results.load().episodes.set_index("episode_id").anomaly_type
     except anomaly_results.ResultsUnavailable:
@@ -534,7 +608,13 @@ def _member_cols(df: pd.DataFrame) -> list[str]:
 
 
 def forecast(target: str = "n_tx", merchant_id: str | None = None) -> dict:
-    fc = _insight(f"forecast_{target}.json")
+    live = live_results.current.get()
+    record = live.forecast_record(target) if live else None
+    fc = record["payload"] if record else None
+    if not live:
+        fc = _insight(f"forecast_{target}.json")
+    if live and fc is None:
+        raise InsightUnavailable("Waiting for the first forecast from a completed detection run.")
     if fc is None:
         raise InsightUnavailable(
             "Forecasts are produced by the AI engine (needs the ML extras): "
@@ -543,6 +623,8 @@ def forecast(target: str = "n_tx", merchant_id: str | None = None) -> dict:
             "then rebuild the backend."
         )
     s = scores()
+    if record:
+        s = live_results.LiveResults(live.db, {"id": record["run_id"], "cutoff": None}).scores
     last = s.date.max()
     hist = s[s.date > last - pd.Timedelta(days=28)]
     labels = fc.get("feature_labels", {})
@@ -670,7 +752,8 @@ def forecast(target: str = "n_tx", merchant_id: str | None = None) -> dict:
         "forecast": points,
         "backtest": backtest,
         "horizon": _horizon_diagnostics(bt_all, margin) if len(bt_all) else [],
-        "selection": _forecast_selection(target),
+        "selection": None if live else _forecast_selection(target),
+        "generated_at": record["published_at"] if record else None,
         "scope_metrics": scope_metrics,
         "alerts": alerts,
     }
@@ -694,5 +777,9 @@ def model_lab() -> dict:
         "selection": _json(anomaly_results.SELECTION_FILE),
         "cleaning": _json("cleaning_report.json"),
         "insights": meta(),
-        "card": anomaly_results.model_card(),
+        "card": (
+            live_results.detection_results.model_card(live.db.session, live.db.version)
+            if (live := live_results.current.get())
+            else anomaly_results.model_card()
+        ),
     }

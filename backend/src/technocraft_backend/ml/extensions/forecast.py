@@ -124,7 +124,7 @@ def _ensemble(P_lgb, Xte, T, ctx):
     return P, p50s
 
 
-def run_forecast(daily: pd.DataFrame, target: str = "n_tx") -> dict:
+def run_forecast(daily: pd.DataFrame, target: str = "n_tx", *, live: bool = False) -> dict:
     panel = daily[["merchant_id", "date", "merchant_category", target, "is_anomaly", "n_dec", "n_tx"]].copy() \
         if target != "n_tx" else daily[["merchant_id", "date", "merchant_category", "n_tx", "is_anomaly", "n_dec"]].copy()
     dates = sorted(panel.date.unique())
@@ -138,11 +138,14 @@ def run_forecast(daily: pd.DataFrame, target: str = "n_tx") -> dict:
     train_end = pd.Timestamp(daily[daily.split == "train"].date.max())
     calib_origins = [train_end - pd.Timedelta(days=k) for k in (22, 15, 8)]
     test_origins = [train_end, train_end + pd.Timedelta(days=7), last - pd.Timedelta(days=7)]
+    if live:
+        test_origins = sorted({last - pd.Timedelta(days=k) for k in (21, 14, 7)}
+                              - set(calib_origins))
     bt_origins = calib_origins + test_origins
     Xall = _features(panel, target, train_origins)
     # ensemble members selected in notebooks/02_forecasting_benchmark.ipynb (default: Transformer)
     from . import forecast_zoo as Z
-    members = _members()
+    members = ["lightgbm_quantile"] if live else _members()
     # a foundation model (Timestral) needs its weights; offline without a cached copy -> it is dropped
     # from the average (logged in metrics) instead of crashing the platform
     unavailable = [m for m in members if not Z.available(m)]
@@ -155,7 +158,7 @@ def run_forecast(daily: pd.DataFrame, target: str = "n_tx") -> dict:
     for T in bt_origins:
         Xtr = Xall[Xall.date <= T]
         Xte = Xall[(Xall.origin == T)].dropna(subset=[target])
-        if Xte.empty:
+        if Xte.empty or Xtr[Xtr.is_anomaly == 0][target].dropna().empty:
             continue
         P = _predict(_fit(Xtr, target), Xte)
         mp = {"lightgbm_quantile": P[:, 1]}
@@ -177,8 +180,8 @@ def run_forecast(daily: pd.DataFrame, target: str = "n_tx") -> dict:
                     mae_model=round(float(np.abs(y - ok.p50).mean()), 3),
                     coverage80_raw=round(float(((y >= ok.p10) & (y <= ok.p90)).mean()), 4),
                     coverage80_calibrated=round(float(((y >= ok.p10 - conf) & (y <= ok.p90 + conf)).mean()), 4),
-                    network_wape_model=round(float(np.abs(net.y - net.p50).sum() / net.y.sum()), 4),
-                    network_wape_naive=round(float(np.abs(net.y - net.naive).sum() / net.y.sum()), 4),
+                    network_wape_model=round(float(np.abs(net.y - net.p50).sum() / max(net.y.sum(), 1)), 4),
+                    network_wape_naive=round(float(np.abs(net.y - net.naive).sum() / max(net.y.sum(), 1)), 4),
                     points=int(len(ok)), date_from=ok.date.min().strftime("%Y-%m-%d"), date_to=ok.date.max().strftime("%Y-%m-%d"))
 
     metrics, conf = {}, 0.0
@@ -190,9 +193,10 @@ def run_forecast(daily: pd.DataFrame, target: str = "n_tx") -> dict:
         member_cols = [c for c in tst.columns if c.startswith("m__")]
         members_test = {c[3:]: round(float(np.abs(tst[target] - tst[c]).sum() / max(tst[target].sum(), 1)), 4)
                         for c in member_cols if tst[c].notna().all()}
-        metrics = dict(scores(tst, conf), conformal_margin=round(conf, 3), members_test_wape=members_test,
-                       evaluation="TEST period (targets 25 Oct - 13 Nov), conformal margin fitted on calibration folds only",
-                       train_backtest=scores(cal, conf),
+        evaluation = ("Rolling-origin backtest on observed days" if live else
+                      "TEST period (targets 25 Oct - 13 Nov), conformal margin fitted on calibration folds only")
+        metrics = dict(scores(tst, conf) if len(tst) else {}, conformal_margin=round(conf, 3), members_test_wape=members_test,
+                       evaluation=evaluation, train_backtest=scores(cal, conf) if len(cal) else None,
                        origins_calibration=[d.strftime("%Y-%m-%d") for d in calib_origins],
                        origins_test=[d.strftime("%Y-%m-%d") for d in test_origins])
 
@@ -214,7 +218,7 @@ def run_forecast(daily: pd.DataFrame, target: str = "n_tx") -> dict:
     # sum of quantiles over-states the spread of a sum: shrink to the sqrt-of-variance band
     spread_lo = np.sqrt(((fc.p50 - fc.p10) ** 2).groupby(fc.date).sum()).to_numpy()
     spread_hi = np.sqrt(((fc.p90 - fc.p50) ** 2).groupby(fc.date).sum()).to_numpy()
-    net_fc["p10"] = net_fc.p50 - spread_lo
+    net_fc["p10"] = (net_fc.p50 - spread_lo).clip(lower=0)
     net_fc["p90"] = net_fc.p50 + spread_hi
     # ---- explainability: exact TreeSHAP of the LightGBM member's P50 (native pred_contrib); it
     # reconstructs that member exactly (fc.members["lightgbm_quantile"]); the final P50 is the members' mean.

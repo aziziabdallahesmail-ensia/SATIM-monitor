@@ -4,6 +4,7 @@
 import type { Context } from "@/lib/types"
 
 export type OpsContext = Context & {
+  evaluated_through?: string | null
   test_period?: { start_date: string; end_date: string }
   train_period?: { start_date: string; end_date: string }
 }

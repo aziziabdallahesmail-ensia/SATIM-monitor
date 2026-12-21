@@ -232,8 +232,8 @@ def aggregate(days: list[dict]) -> dict:
             "drivers": drivers, "verdict": verdict, "recommendations": peak["recommendations"]}
 
 
-def main() -> None:
-    s = pd.read_csv(Path(config.ARTIFACT_DIR) / "merchant_day_scores.csv", dtype={"merchant_id": str, "date_str": str})
+def build_rootcause(s: pd.DataFrame, *, threshold=None) -> dict:
+    threshold = config.THRESHOLD_OPEN if threshold is None else threshold
     X = build_features(s)
     y = s.anomaly_score.astype(float)
     params = dict(objective="regression", n_estimators=600, learning_rate=0.03, num_leaves=15, min_child_samples=10,
@@ -253,11 +253,11 @@ def main() -> None:
         "r2": round(float(1 - ((y - oof) ** 2).sum() / ((y - y.mean()) ** 2).sum()), 3),
         "mae_points": round(float(np.abs(y - oof).mean()), 2),
         "mae_points_unusual_days": round(float(np.abs(y[hot] - oof[hot]).mean()), 2),
-        "flag_agreement": round(float(((oof >= config.THRESHOLD_OPEN) == (s.is_anomaly == 1)).mean()), 4),
+        "flag_agreement": round(float(((oof >= threshold) == (s.is_anomaly == 1)).mean()), 4),
         "protocol": "5-fold out-of-fold, folds grouped by merchant",
     }
     model = lgb.LGBMRegressor(**params).fit(X, y).booster_
-    idx = s.index[hot]
+    idx = s.index[hot | (s.is_anomaly == 1)]
     days = explain_rows(model, s, X, idx)
     sample = X.sample(min(2000, len(X)), random_state=config.SEED)
     contrib = model.predict(sample, pred_contrib=True)
@@ -270,7 +270,7 @@ def main() -> None:
             episodes.setdefault(d["episode_id"], []).append(d)
         if d["flagged"] and d["incident_id"]:
             incidents.setdefault(d["incident_id"], []).append(d)
-    payload = {
+    return {
         "built_at": datetime.now().isoformat(timespec="seconds"),
         "model": {"type": "LightGBM surrogate of the engine score, exact TreeSHAP (pred_contrib)",
                   "features": {f: {"label": v[0], "family": v[1]} for f, v in FEATURES.items()},
@@ -280,10 +280,14 @@ def main() -> None:
         "episodes": {k: aggregate(v) for k, v in episodes.items()},
         "incidents": {k: aggregate(v) for k, v in incidents.items()},
     }
+
+
+def main() -> None:
+    scores = pd.read_csv(Path(config.ARTIFACT_DIR) / "merchant_day_scores.csv", dtype={"merchant_id": str, "date_str": str})
+    payload = build_rootcause(scores)
     path = insights_dir() / "rootcause.json"
     path.write_text(json.dumps(payload, separators=(",", ":"), default=lambda o: None if isinstance(o, float) and math.isnan(o) else str(o)))
-    print(f"wrote {path} ({path.stat().st_size / 1024:.0f} kB): {len(days)} days, {len(episodes)} episodes, "
-          f"{len(incidents)} incidents; fidelity {fidelity}")
+    print(f"wrote {path} ({path.stat().st_size / 1024:.0f} kB)")
 
 
 if __name__ == "__main__":

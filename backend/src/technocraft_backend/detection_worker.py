@@ -123,6 +123,13 @@ def save_result(store, run_id, revision, coverage, result, *, lease=None):
                         Jsonb(episode["facts"]),
                     ),
                 )
+            cur.executemany(
+                "insert into pipeline.detection_insights(run_id, kind, payload) values (%s,%s,%s)",
+                [
+                    (run_id, kind, Jsonb(payload))
+                    for kind, payload in result.get("insights", {}).items()
+                ],
+            )
             cur.execute(
                 "update pipeline.detection_runs set state='completed',completed_at=now(),meta=%s "
                 "where id=%s and state='running' returning version",
@@ -161,7 +168,18 @@ def cycle(settings, store, features, *, lease=None, stop=None, now=None, evaluat
         "cutoff": cutoff.isoformat(),
         "code_signature": code_signature(),
     }
-    fingerprint = digest(lineage)
+    eligible = [
+        row["id"]
+        for row in rows
+        if row["source_split"] == "live"
+        and row["transaction_date"]
+        and reference["cutoff"] < row["transaction_date"].date() <= cutoff
+    ]
+    # Open-day receipts advance CDC without changing the data eligible for scoring.
+    fingerprint = digest(
+        {key: value for key, value in lineage.items() if key != "revision"}
+        | {"eligible_source_ids": eligible}
+    )
     with store.connection() as conn:
         previous = conn.execute(
             "select id from pipeline.detection_runs where version=%s "

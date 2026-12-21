@@ -182,17 +182,28 @@ def test_calendar_scheduler_skips_unchanged_retries_failure_and_retains_new_revi
     monkeypatch.setattr("technocraft_backend.detection_worker.code_signature", lambda: "test-code")
     store, features = detection_store
     settings = Settings(store.pool.conninfo, "private-detection-test-token")
-    evaluated = []
 
-    def evaluator(inputs, run_id, *_):
-        evaluated.append(inputs)
+    def receipt(day):
         with store.connection() as conn:
+            source = conn.execute(
+                "insert into public.training_transactions (merchant_id,masked_pan,transaction_date,"
+                "amount,payment_channel,transaction_status,merchant_category) "
+                "select merchant_id,masked_pan,%s,amount,payment_channel,transaction_status,"
+                "merchant_category from public.training_transactions where id=1 returning id",
+                (day,),
+            ).fetchone()
+            conn.execute(
+                "insert into pipeline.detection_receipts values ('v1',%s)", (source["id"],)
+            )
             conn.execute(
                 "update pipeline.detection_revisions set revision=revision+1 where version='v1'"
             )
+
+    def evaluator(*_):
+        receipt(datetime(2026, 10, 25, 9))
         return {"days": [], "episodes": [], "meta": {}}
 
-    clock = datetime(2026, 10, 25, 12, tzinfo=UTC)
+    clock = datetime(2026, 10, 26, 12, tzinfo=UTC)
     first = cycle(settings, store, features, now=clock, evaluator=evaluator)
     assert first["state"] == "completed"
     with store.connection() as conn:
@@ -206,6 +217,7 @@ def test_calendar_scheduler_skips_unchanged_retries_failure_and_retains_new_revi
         evaluator=lambda *_: {"days": [], "episodes": [], "meta": {}},
     )
     assert second["run_id"] != first["run_id"]
+    receipt(datetime(2026, 10, 26, 9))
     assert cycle(settings, store, features, now=clock)["state"] == "unchanged"
 
     def failure(*_):

@@ -18,6 +18,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { PulseLine } from "@/components/motion"
 import { useApi } from "@/lib/auth"
 import { useFilters } from "@/lib/filters"
+import { useLiveRefresh } from "@/hooks/use-live-refresh"
 import { fmtDateTime, fmtRelative } from "@/lib/format"
 import type { FreshnessState } from "@/lib/types"
 import { cn } from "cn"
@@ -52,6 +53,7 @@ const STATE: Record<FreshnessState, { label: string; color: string; icon: React.
 const AUTO_KEY = "satim.auto-refresh"
 export const AUTO_REFRESH_OPTIONS = [
   { value: "0", label: "Off" },
+  { value: "2000", label: "Every 2 s" },
   { value: "30000", label: "Every 30 s" },
   { value: "60000", label: "Every minute" },
   { value: "300000", label: "Every 5 min" },
@@ -59,27 +61,22 @@ export const AUTO_REFRESH_OPTIONS = [
 
 function readAuto() {
   try {
-    return localStorage.getItem(AUTO_KEY) ?? "60000"
+    return localStorage.getItem(AUTO_KEY) ?? "2000"
   } catch {
-    return "60000"
+    return "2000"
   }
 }
 
-/** Applies the chosen auto-refresh interval to every query. */
-export function useAutoRefresh() {
-  const queryClient = useQueryClient()
+function useAutoRefresh() {
   const [interval, setIntervalValue] = React.useState(readAuto)
+  useLiveRefresh(Number(interval) || false)
   React.useEffect(() => {
-    const ms = Number(interval)
-    queryClient.setDefaultOptions({
-      queries: { ...queryClient.getDefaultOptions().queries, refetchInterval: ms > 0 ? ms : false },
-    })
     try {
       localStorage.setItem(AUTO_KEY, interval)
     } catch {
-      /* ignore */
+      // The current selection still applies.
     }
-  }, [interval, queryClient])
+  }, [interval])
   return [interval, setIntervalValue] as const
 }
 
@@ -159,7 +156,7 @@ export function RefreshControls() {
   const label = AUTO_REFRESH_OPTIONS.find((o) => o.value === interval)?.label ?? "Off"
   return (
     <div className="flex items-center">
-      <Button variant="outline" className="h-9 rounded-r-none" onClick={refresh} disabled={fetching > 0} aria-label="Refresh data">
+      <Button variant="outline" className="h-9 rounded-r-none" onClick={refresh} aria-label="Refresh data">
         <RefreshCwIcon data-icon="inline-start" className={fetching > 0 ? "animate-spin" : undefined} />
         <span className="hidden sm:inline">Refresh</span>
       </Button>

@@ -149,15 +149,15 @@ export function AnomalyDetailPage() {
         }
       : null
   const ops = useQuery({
-    queryKey: ["ops-merchant", window],
-    queryFn: ({ signal }) => api.merchantOps(window!.merchant_id, window!, signal),
+    queryKey: ["ops-merchant", window, anomalyId],
+    queryFn: ({ signal }) => api.merchantOps(window!.merchant_id, window!, signal, anomalyId),
     enabled: Boolean(window),
     refetchInterval: false,
   })
   const hourDay = xaiDay ?? xai.data?.peak_date ?? a?.period.start_date ?? null
   const hours = useQuery({
-    queryKey: ["day-hours", a?.merchant_id, hourDay],
-    queryFn: ({ signal }) => api.dayHours(a!.merchant_id, hourDay!, signal),
+    queryKey: ["day-hours", a?.merchant_id, hourDay, anomalyId],
+    queryFn: ({ signal }) => api.dayHours(a!.merchant_id, hourDay!, signal, anomalyId),
     enabled: Boolean(a && hourDay),
     refetchInterval: false,
   })
