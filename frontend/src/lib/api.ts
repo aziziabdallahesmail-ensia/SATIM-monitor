@@ -22,6 +22,8 @@ import type {
   ForecastTarget,
   Granularity,
   InsightsStatus,
+  IntradaySnapshot,
+  LiveStatus,
   MerchantBrief,
   MerchantDetail,
   MerchantList,
@@ -57,8 +59,10 @@ import type {
   ChatMessage,
 } from "@/lib/assistant-types"
 
+import { replay } from "@/lib/replay"
+
 export const API_BASE =
-  (import.meta.env.VITE_API_BASE as string | undefined) ?? "/api"
+  replay?.apiBase ?? (import.meta.env.VITE_API_BASE as string | undefined) ?? "/api"
 
 /** Error categories that drive the interface states (error / unavailable / auth). */
 export type ApiErrorKind =
@@ -157,6 +161,7 @@ async function send(
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       signal,
+      ...(replay ? { redirect: "error" as const } : {}),
       body: body === undefined ? undefined : JSON.stringify(body),
     })
   } catch (error) {
@@ -315,6 +320,9 @@ export function createApi(token: string | null) {
         undefined,
         signal
       ),
+    intraday: (filters: ActivityFilters, signal?: AbortSignal) =>
+      get<IntradaySnapshot>("/detection/intraday", f(filters), signal),
+    liveStatus: (signal?: AbortSignal) => get<LiveStatus>("/live/status", undefined, signal),
     detectionStatus: (signal?: AbortSignal) =>
       get<DetectionStatus>("/detection/status", undefined, signal),
     anomalies: (
@@ -367,10 +375,10 @@ export function createApi(token: string | null) {
       get<RootCauseData>("/ops/root-cause", { ...ops(filters), ...(day ? { day } : {}) }, signal),
     merchantDirectory: (filters: ActivityFilters, signal?: AbortSignal) =>
       get<MerchantDirectory>("/ops/merchants", ops(filters, true), signal),
-    merchantOps: (id: string, filters: ActivityFilters, signal?: AbortSignal) =>
-      get<MerchantOps>(`/ops/merchants/${encodeURIComponent(id)}`, ops(filters), signal),
-    dayHours: (id: string, day: string, signal?: AbortSignal) =>
-      get<DayHours>(`/ops/merchants/${encodeURIComponent(id)}/hours/${day}`, undefined, signal),
+    merchantOps: (id: string, filters: ActivityFilters, signal?: AbortSignal, anomalyId?: string) =>
+      get<MerchantOps>(`/ops/merchants/${encodeURIComponent(id)}`, { ...ops(filters), anomaly_id: anomalyId }, signal),
+    dayHours: (id: string, day: string, signal?: AbortSignal, anomalyId?: string) =>
+      get<DayHours>(`/ops/merchants/${encodeURIComponent(id)}/hours/${day}`, { anomaly_id: anomalyId }, signal),
     valueCase: (signal?: AbortSignal) => get<ValueCaseInputs>("/ops/value-case", undefined, signal),
     pipelineStatus: (signal?: AbortSignal) =>
       get<PipelineStatus>("/pipeline/status", undefined, signal),

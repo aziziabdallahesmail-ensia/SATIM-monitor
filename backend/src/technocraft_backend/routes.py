@@ -6,7 +6,15 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 from pydantic import Field
 
-from . import anomaly_results, detection_results, insights, operations, reports
+from . import (
+    anomaly_results,
+    detection_results,
+    insights,
+    intraday_results,
+    live_results,
+    operations,
+    reports,
+)
 from .analytics import Analytics
 from .schemas import (
     ActivityFilters,
@@ -21,6 +29,7 @@ from .schemas import (
     Dimension,
     FilterOptions,
     Granularity,
+    IntradaySnapshot,
     MerchantDetail,
     MerchantList,
     ModelCard,
@@ -144,6 +153,16 @@ def monitoring_router(settings, database, authenticate):
     def transaction_context(transaction_id: Annotated[int, Path(gt=0)], db: service):
         return db.transaction_context(transaction_id)
 
+    @router.get("/live/status")
+    def live_status(db: service, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return detection_results.live_status(db.session, settings)
+
+    @router.get("/detection/intraday", response_model=IntradaySnapshot)
+    def intraday(query: Annotated[ActivityFilters, Query()], db: service, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return intraday_results.snapshot(db.session, settings, query)
+
     @router.get("/detection/status", response_model=DetectionStatus)
     def detection_status(db: service):
         return detection_results.status(db.session, settings)
@@ -212,6 +231,9 @@ def monitoring_router(settings, database, authenticate):
             query.sections,
             datetime.now(UTC),
         )
+        if settings.detection_results_source == "database":
+            run = detection_results.latest(db.session, settings.version)
+            data.evaluated_through = run["cutoff"] if run else None
         return Response(
             reports.render_pdf(data),
             media_type="application/pdf",
@@ -266,8 +288,11 @@ def monitoring_router(settings, database, authenticate):
     def insight_unavailable(message: str):
         return HTTPException(503, {"code": "insight_unavailable", "message": message})
 
-    def served(fn, *args):
+    def served(db, fn, *args, episode_id=None):
         try:
+            if settings.detection_results_source == "database":
+                with live_results.use(db, episode_id):
+                    return fn(*args)
             return fn(*args)
         except anomaly_results.ResultsUnavailable:
             raise unavailable() from None
@@ -275,62 +300,72 @@ def monitoring_router(settings, database, authenticate):
             raise insight_unavailable(str(exc)) from None
 
     @router.get("/insights/status", response_model=dict[str, Any])
-    def insights_status():
-        return insights.meta() | {"forecast": insights.forecast_status()}
+    def insights_status(db: service):
+        return served(db, lambda: insights.meta() | {"forecast": insights.forecast_status()})
 
     @router.get("/anomalies/{anomaly_id}/xai", response_model=dict[str, Any])
     def anomaly_xai(
+        db: service,
         anomaly_id: Annotated[str, Path(min_length=1, max_length=200)],
         merchant_id: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
         start: Annotated[date | None, Query()] = None,
         end: Annotated[date | None, Query()] = None,
     ):
-        found = served(insights.anomaly_xai, anomaly_id, merchant_id, start, end)
+        found = served(
+            db, insights.anomaly_xai, anomaly_id, merchant_id, start, end, episode_id=anomaly_id
+        )
         if found is None:
             raise HTTPException(404, "Anomaly not found")
         return found
 
     @router.get("/anomalies/{anomaly_id}/root-cause", response_model=dict[str, Any])
     def anomaly_root_cause(
+        db: service,
         anomaly_id: Annotated[str, Path(min_length=1, max_length=200)],
         merchant_id: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
         start: Annotated[date | None, Query()] = None,
         end: Annotated[date | None, Query()] = None,
     ):
-        found = served(insights.root_cause, anomaly_id, merchant_id, start, end)
+        found = served(
+            db, insights.root_cause, anomaly_id, merchant_id, start, end, episode_id=anomaly_id
+        )
         if found is None:
             raise HTTPException(404, "Anomaly not found")
         return found
 
     @router.get("/triage", response_model=dict[str, Any])
-    def triage(as_of: Annotated[date | None, Query()] = None):
-        return served(insights.triage, as_of)
+    def triage(db: service, as_of: Annotated[date | None, Query()] = None):
+        return served(db, insights.triage, as_of)
 
     @router.get("/network/incidents", response_model=dict[str, Any])
-    def network_incidents():
-        return served(insights.network)
+    def network_incidents(db: service):
+        return served(db, insights.network)
 
     @router.get("/merchants/{merchant_id}/brief", response_model=dict[str, Any])
-    def merchant_brief(merchant_id: Annotated[str, Path(min_length=1, max_length=200)]):
-        found = served(insights.brief, merchant_id)
+    def merchant_brief(
+        db: service, merchant_id: Annotated[str, Path(min_length=1, max_length=200)]
+    ):
+        found = served(db, insights.brief, merchant_id)
         if found is None:
             raise HTTPException(404, "Merchant not found")
         return found
 
     @router.get("/forecast", response_model=dict[str, Any])
     def forecast(
+        db: service,
         target: Annotated[Literal["n_tx", "amt_acc"], Query()] = "n_tx",
         merchant_id: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
     ):
-        return served(insights.forecast, target, merchant_id)
+        return served(db, insights.forecast, target, merchant_id)
 
     @router.get("/model/lab", response_model=dict[str, Any])
-    def model_lab():
-        return served(insights.model_lab)
+    def model_lab(db: service):
+        return served(db, insights.model_lab)
 
     # ---- operator screens computed from the engine's stored results (operations.py)
     @router.get("/ops/overview", response_model=dict[str, Any])
     def ops_overview(
+        db: service,
         start_date: Annotated[date | None, Query()] = None,
         end_date: Annotated[date | None, Query()] = None,
         merchant_category: Annotated[str | None, Query(max_length=200)] = None,
@@ -340,6 +375,7 @@ def monitoring_router(settings, database, authenticate):
         transaction_status: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
     ):
         return served(
+            db,
             lambda: operations.overview(
                 start_date,
                 end_date,
@@ -348,48 +384,58 @@ def monitoring_router(settings, database, authenticate):
                 source_split,
                 channel=payment_channel,
                 status=transaction_status,
-            )
+            ),
         )
 
     @router.get("/ops/root-cause", response_model=dict[str, Any])
     def ops_root_cause(
+        db: service,
         start_date: Annotated[date | None, Query()] = None,
         end_date: Annotated[date | None, Query()] = None,
         day: Annotated[date | None, Query()] = None,
     ):
-        return served(operations.root_cause, start_date, end_date, day)
+        return served(db, operations.root_cause, start_date, end_date, day)
 
     @router.get("/ops/merchants", response_model=dict[str, Any])
     def ops_merchants(
+        db: service,
         start_date: Annotated[date | None, Query()] = None,
         end_date: Annotated[date | None, Query()] = None,
         merchant_category: Annotated[str | None, Query(max_length=200)] = None,
     ):
-        return served(operations.merchants, start_date, end_date, merchant_category)
+        return served(db, operations.merchants, start_date, end_date, merchant_category)
 
     @router.get("/ops/merchants/{merchant_id}", response_model=dict[str, Any])
     def ops_merchant(
+        db: service,
         merchant_id: Annotated[str, Path(min_length=1, max_length=200)],
         start_date: Annotated[date | None, Query()] = None,
         end_date: Annotated[date | None, Query()] = None,
+        anomaly_id: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
     ):
-        found = served(operations.merchant, merchant_id, start_date, end_date)
+        found = served(
+            db, operations.merchant, merchant_id, start_date, end_date, episode_id=anomaly_id
+        )
         if found is None:
             raise HTTPException(404, "Merchant not found")
         return found
 
     @router.get("/ops/merchants/{merchant_id}/hours/{day}", response_model=dict[str, Any])
     def ops_anomaly_hours(
+        db: service,
         merchant_id: Annotated[str, Path(min_length=1, max_length=200)],
         day: Annotated[date, Path()],
+        anomaly_id: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
     ):
-        found = served(operations.anomaly_day_hours, merchant_id, day.isoformat())
+        found = served(
+            db, operations.anomaly_day_hours, merchant_id, day.isoformat(), episode_id=anomaly_id
+        )
         if found is None:
             raise insight_unavailable("Hourly activity has not been exported yet")
         return found
 
     @router.get("/ops/value-case", response_model=dict[str, Any])
-    def ops_value_case():
-        return served(operations.value_case)
+    def ops_value_case(db: service):
+        return served(db, operations.value_case)
 
     return router

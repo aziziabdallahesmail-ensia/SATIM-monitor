@@ -106,6 +106,8 @@ def main():
         "profile-worker",
         "detect-once",
         "detection-worker",
+        "insights-worker",
+        "intraday-worker",
     ):
         sub.add_parser(name)
     loader = sub.add_parser("load-data")
@@ -127,6 +129,16 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     try:
         settings = Settings.from_env()
+        if args.command == "intraday-worker":
+            from .intraday import run
+
+            run(settings)
+            return 0
+        if args.command == "insights-worker":
+            from .insights_worker import run
+
+            run(settings)
+            return 0
         if args.command in ("detect-once", "detection-worker"):
             from .detection_worker import run
 

@@ -18,7 +18,7 @@ x-backend: &backend
     PROFILING_INTERVAL_SECONDS: ${PROFILING_INTERVAL_SECONDS:-300}
     DETECTION_INTERVAL_SECONDS: ${DETECTION_INTERVAL_SECONDS:-60}
     DETECTION_GRACE_SECONDS: ${DETECTION_GRACE_SECONDS:-300}
-    DETECTION_RESULTS_SOURCE: ${DETECTION_RESULTS_SOURCE:-artifacts}
+    DETECTION_RESULTS_SOURCE: ${DETECTION_RESULTS_SOURCE:-database}
     KAFKA_BOOTSTRAP_SERVERS: kafka:9092
     KAFKA_CONNECT_URL: http://connect:8083
     KAFKA_TOPIC_PREFIX: ${KAFKA_TOPIC_PREFIX:-satim}
@@ -161,7 +161,7 @@ services:
       postgres: {condition: service_healthy}
     restart: unless-stopped
 
-  detection:
+  detection: &detection
     <<: *backend
     build:
       context: .
@@ -174,6 +174,14 @@ services:
       postgres: {condition: service_healthy}
     restart: unless-stopped
     stop_grace_period: 30s
+
+  intraday:
+    <<: *detection
+    command: [uv, run, --frozen, --no-dev, --no-sync, --extra, detection, technocraft, intraday-worker]
+
+  insights:
+    <<: *detection
+    command: [uv, run, --frozen, --no-dev, --no-sync, --extra, detection, technocraft, insights-worker]
 
   # Local mail catcher: every alert email lands in its web inbox instead of real mailboxes.
   mailpit:

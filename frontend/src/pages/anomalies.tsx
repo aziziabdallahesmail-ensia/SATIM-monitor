@@ -3,6 +3,7 @@ import { CpuIcon, SirenIcon } from "lucide-react"
 import { useNavigate } from "react-router"
 
 import { PageHeader } from "@/components/app-shell"
+import { IntradayPanel } from "@/components/intraday-panel"
 import {
   AnomalyTypeBadge,
   CriticalityBadge,
@@ -112,7 +113,7 @@ export function AnomaliesPage() {
   const size = 50
   // engine period (default: whole dataset, or the chosen split's period) shared with the Overview, so both screens agree
   const ctx = useQuery({
-    queryKey: ["ops-overview", filters.start_date, filters.end_date, filters.merchant_category, filters.source_split],
+    queryKey: ["ops-overview", filters],
     queryFn: ({ signal }) => api.overview(filters, signal),
     placeholderData: keepPreviousData,
   })
@@ -120,7 +121,12 @@ export function AnomaliesPage() {
   const scoped = period ? { ...filters, start_date: period.start_date ?? undefined, end_date: period.end_date ?? undefined } : filters
 
   const exportAll = async () => {
-    const all = await api.anomalies(scoped, { anomaly_type: type || null, criticality: criticality || null, limit: 500, offset: 0 })
+    const options = { anomaly_type: type || null, criticality: criticality || null, limit: 200 }
+    const all = await api.anomalies(scoped, { ...options, offset: 0 })
+    for (let offset = options.limit; offset < (all.total ?? 0); offset += options.limit) {
+      const more = await api.anomalies(scoped, { ...options, offset })
+      all.items.push(...more.items)
+    }
     downloadCsv(
       "anomalies.csv",
       all.items.map((a) => ({
@@ -250,6 +256,7 @@ export function AnomaliesPage() {
       </PageHeader>
 
       <StaleBanner query={query} />
+      <IntradayPanel filters={filters} />
       <DetectionFreshness />
       {query.isPending ? (
         <Card>
@@ -266,13 +273,9 @@ export function AnomaliesPage() {
               <EmptyMedia variant="icon">
                 <CpuIcon />
               </EmptyMedia>
-              <EmptyTitle>Anomaly detection is not connected yet</EmptyTitle>
+              <EmptyTitle>No confirmed results yet</EmptyTitle>
               <EmptyDescription>
-                The backend answered “{data?.message}”. It deliberately returns
-                no results rather than showing training labels as detections. As
-                soon as the AI engine is integrated, each anomaly will be listed
-                here with its merchant, period, type, continuous score and
-                criticality, and will open a full explanation.
+                Same-day predictions appear in the intraday panel as they become available.
               </EmptyDescription>
             </EmptyHeader>
           </Empty>

@@ -197,6 +197,30 @@ create table if not exists pipeline.detection_runs (
 );
 create index if not exists detection_runs_latest_idx
     on pipeline.detection_runs (version, completed_at desc) where state = 'completed';
+create table if not exists pipeline.intraday_snapshots (
+    version text primary key references pipeline.artifacts(version),
+    id uuid not null,
+    day date not null,
+    evaluated_through timestamptz,
+    state text not null check (state in ('current', 'ingestion_delayed')),
+    items jsonb not null,
+    published_at timestamptz not null default clock_timestamp()
+);
+create table if not exists pipeline.detection_insights (
+    run_id uuid not null references pipeline.detection_runs(id) on delete cascade,
+    kind text not null,
+    payload jsonb not null,
+    published_at timestamptz not null default clock_timestamp(),
+    primary key (run_id, kind)
+);
+create index if not exists detection_insights_kind_idx
+    on pipeline.detection_insights (kind, published_at desc);
+create index if not exists transaction_results_processed_idx
+    on pipeline.transaction_results (version, processed_at desc);
+create index if not exists cleaned_transactions_published_idx
+    on pipeline.cleaned_transactions (version, published_at desc) where published_at is not null;
+create index if not exists cleaned_transactions_day_idx
+    on pipeline.cleaned_transactions (version, transaction_day);
 create table if not exists pipeline.detection_coverage (
     run_id uuid not null references pipeline.detection_runs(id) on delete cascade,
     source_id bigint not null,
@@ -212,6 +236,9 @@ create table if not exists pipeline.detection_days (
     payload jsonb not null,
     primary key (run_id, merchant_id, day)
 );
+create index if not exists detection_days_episode_idx
+    on pipeline.detection_days (run_id, (payload->>'episode_id'), day)
+    where payload->>'episode_id' is not null;
 create table if not exists pipeline.detection_episodes (
     id text primary key,
     run_id uuid not null references pipeline.detection_runs(id) on delete cascade,

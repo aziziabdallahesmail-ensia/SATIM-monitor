@@ -1,4 +1,4 @@
--- LOCAL full rebuild: stop backend, worker, profiling and detection before running.
+-- LOCAL full rebuild: stop backend, worker, profiling, detection, intraday and insights before running.
 -- Deletes derived data for ALL preprocessing versions, including frozen artifacts,
 -- detection references/results and profiling snapshots. Back up the database first.
 -- Preserves source transactions/labels, Feast definitions, CDC signals/heartbeat,
@@ -39,7 +39,11 @@ begin
         || 'pipeline.detection_revisions, pipeline.detection_receipts, '
         || 'pipeline.detection_references, pipeline.detection_runs, '
         || 'pipeline.detection_coverage, pipeline.detection_days, '
-        || 'pipeline.detection_episodes';
+        || 'pipeline.detection_episodes'
+        || case when to_regclass('pipeline.detection_insights') is not null
+                then ', pipeline.detection_insights' else '' end
+        || case when to_regclass('pipeline.intraday_snapshots') is not null
+                then ', pipeline.intraday_snapshots' else '' end;
 end $$;
 
 commit;

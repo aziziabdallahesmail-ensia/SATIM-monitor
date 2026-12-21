@@ -17,8 +17,8 @@ Everything runs locally with one command. No cloud account, external identity se
 
 ```
 TechnoCraft/
-├── compose.yaml          # postgres, kafka, connect, initialize, backend, worker, profiling, detection, mailpit, frontend
-├── compose.simulation.yaml  # separate, disposable stack for the streaming simulation (section 2)
+├── compose.yaml          # postgres, kafka, connect, initialize, backend, worker, profiling, detection, intraday, insights, mailpit, frontend
+├── compose.simulation.yaml  # disposable replay backend for the regular dashboard (section 2)
 ├── .env.example          # copy to .env (private; never committed)
 ├── data/                 # official CSVs (shared, read-only)
 ├── backend/              # Python project (uv): src/technocraft_backend, tests, db/bootstrap.sql, Dockerfile
@@ -81,7 +81,7 @@ Data is kept in the Docker volumes `technocraft_postgres-data` and `technocraft_
 
 ## 2. Web console: features
 
-All numbers on screen are computed by the backend; the frontend computes no metrics of its own. The anomaly-facing screens (Overview, Anomalies, Network incidents, Merchants, Forecast, Value case) read the AI engine's stored results (`DETECTION_RESULTS_SOURCE=artifacts`, the default), which cover 1 Sep – 13 Nov 2026 including the evaluation period; on the Overview and Anomalies screens, "All data splits" shows the whole period, "Historical (train)" 1 Sep – 24 Oct and "Evaluation (test)" 25 Oct – 13 Nov, while the other engine screens default to the evaluation period. Indicators are compared with the previous period of equal length when the data covers it; for a period that starts with the data, the cards say there is no earlier data. Transactions, Profiling and the chat assistant read the live database.
+The main console uses PostgreSQL by default. The Overview, Transactions, and merchant pages update as the CDC worker cleans incoming payments. Intraday predictions compare activity so far with the same time on comparable days in Africa/Algiers. They refresh every minute and appear as provisional. The daily detector confirms completed merchant-days after midnight and the configured grace period. Forecasts and detailed root-cause analysis are generated in the background from completed runs. Select `DETECTION_RESULTS_SOURCE=artifacts` explicitly to inspect the saved evaluation results for September 1 through November 13, 2026.
 
 | # | Feature | Where | Backend endpoints |
 | --- | --- | --- | --- |
@@ -120,17 +120,17 @@ Additional features:
 | **Anomalies → detail** | Plain-language explanation, observed vs usual level, plus *How the engine decided*: exact Shapley breakdown of the score, decision trace (which rule fired), normal range of every indicator for that day, expected-level formula, day by day across the episode |
 | **Triage queue** | Anomalies grouped into incidents (network-wide or merchant) and strictly ranked by priority (impact, urgency, confidence, breadth, actionability), with owner and first steps; replayable at any past date |
 | **Network incidents** | Problems shared by many merchants at once: merchants flagged per day, **rejection map channel × day** (click a day), **channel × hour** map of the worst (or selected) day, **activity vs usual by category × day** (separates holidays from incidents), then each confirmed incident with impacted merchants and root-cause hypothesis |
-| **Forecast** | Next 7 days per merchant or for the whole network, with an 80 % range, drivers (TreeSHAP) and look-ahead alerts. Produced by a full engine run (see below) |
+| **Forecast** | Next 7 days per merchant or for the whole network, with an 80 % range, drivers (TreeSHAP) and look-ahead alerts. Updated by the insights worker after completed detection runs |
 | **Merchant → Brief** | Printable one-page health brief: status, KPIs vs previous period, episodes with explanations, outlook, follow-up |
 
-These screens read the engine's stored results through read-only endpoints; nothing in the database is changed. Detailed explanations and model-lab data live in `backend/artifacts/insights/`; regenerate them from the stored scores (no PyTorch needed) with:
+In explicit artifact mode, the console reads saved explanations and model-lab data from `backend/artifacts/insights/`. Regenerate them from saved scores with:
 
 ```bash
 cd backend
 uv run --with-requirements requirements-ml.txt python -m technocraft_backend.ml.pipeline.export_insights
 ```
 
-The hourly maps (channel × hour, merchant hour × day, hour-by-hour chart) use payment counts aggregated from the cleaned train + test transactions, stored in `artifacts/insights/activity.json` (counts only, no card data):
+For artifact mode, export the hourly counts from the cleaned training and evaluation transactions:
 
 ```bash
 cd backend
@@ -149,13 +149,13 @@ The Forecast page is written for operations staff: the expected activity for the
 
 ### Anomaly screens and the AI engine
 
-The anomaly screens show the results of the integrated **AI engine**: 32 anomaly episodes (82 flagged merchant-days), each with a criticality, an official anomaly type, a 0–1 score and a grounded explanation (observed vs usual level, contributing factors, recommended action). The engine is a statistical evidence engine with a deep-ensemble consensus (AutoEncoder, VAE, Transformer-AE, k-NN, MCD), selected in `backend/notebooks/` (held-out cross-validation F1 0.968 on 7 labelled training episodes). Details: [docs/models/MODEL_REPORT.md](docs/models/MODEL_REPORT.md) and [docs/models/TEST_METRICS.md](docs/models/TEST_METRICS.md).
+The anomaly screens show completed merchant-day episodes from the **AI engine**. Each episode includes a criticality, an official anomaly type, a 0–1 score and a grounded explanation. The saved evaluation run contains 32 episodes and 82 flagged merchant-days. The engine is a statistical evidence engine with a deep-ensemble consensus (AutoEncoder, VAE, Transformer-AE, k-NN, MCD), selected in `backend/notebooks/` (held-out cross-validation F1 0.968 on 7 labelled training episodes). Details: [docs/models/MODEL_REPORT.md](docs/models/MODEL_REPORT.md) and [docs/models/TEST_METRICS.md](docs/models/TEST_METRICS.md).
 
-The prediction file is **`backend/outputs/y_pred_anomalies.csv`** (711 rows, template order, 50 flagged). `GET /model` shows its SHA-256.
+The prediction file is **`backend/outputs/y_pred_anomalies.csv`** (711 rows, template order, 50 flagged). `GET /model` shows its SHA-256 in artifact mode.
 
 Each detected incident also gets a predicted **anomaly type** with a confidence (7 / 7 labelled incidents typed correctly); the per-day types for the test period are in `backend/outputs/y_pred_anomaly_types.csv`. See [docs/models/ANOMALY_TYPES.md](docs/models/ANOMALY_TYPES.md).
 
-The containers serve the engine's stored results and do not need the ML packages. To re-run the engine (about 3 minutes, deterministic) and then serve the new results:
+The detection and insights services install the ML dependencies. To regenerate the offline evaluation artifacts:
 
 ```bash
 cd backend
@@ -175,20 +175,15 @@ email lands in **Mailpit** (http://127.0.0.1:8025). For real delivery set `SMTP_
 `ALERT_SENDER=Name <address>` in `.env`, then `docker compose up -d backend detection`.
 Details, rules and deliverability advice: [docs/alerts.md](docs/alerts.md).
 
-### Streaming simulation (live demo)
+### Replay transactions in the main dashboard
 
-To show transactions arriving and being scored in real time, a separate disposable stack
-replays `X_test_transactions.csv` through the real CDC pipeline and detector (the main
-stack can keep running):
+Start the regular console, then run:
 
 ```bash
 python backend/scripts/simulate_stream.py --days 2 --min-delay 0.25 --max-delay 0.75
 ```
 
-Open the printed URL, paste the access token from the file it names, and click **Start**.
-**End session** or Ctrl+C removes everything. The launcher works with `docker compose` or
-`docker-compose`. Details: [docs/simulation.md](docs/simulation.md).
-
+Open the printed link and sign in with the temporary token from the file named by the launcher. Replay starts when the isolated pipeline is ready. The normal dashboard shows payments as they are processed and provisional predictions at simulated hourly checkpoints and confirmed anomalies as each replay day closes. **Exit replay** returns to live monitoring. Ctrl+C in the launcher removes the isolated replay resources. See [Replay operations](docs/simulation.md).
 ## 3. Development
 
 **Frontend** (hot reload, proxies `/api` to the backend on port 8000):
@@ -264,7 +259,7 @@ without stopping transaction processing.
 | `CORS_ORIGINS` | Only needed if a browser calls the API directly. The bundled console uses its `/api` proxy instead. |
 | `PREPROCESSING_VERSION`, `KAFKA_*`, `DEBEZIUM_*` | Pipeline versioning and stream names (defaults are fine) |
 | `PROFILING_INTERVAL_SECONDS` | Background clustering interval; default 300, allowed 30–3600 seconds |
-| `DETECTION_RESULTS_SOURCE` | `artifacts` (default: serve the engine's stored run, covering the test period) or `database` (serve the live detector's results) |
+| `DETECTION_RESULTS_SOURCE` | `database` (default, use operational results) or `artifacts` (serve the stored evaluation run) |
 | `ALERTS_ENABLED`, `ALERT_LOOKBACK_DAYS` | Critical email alerts on/off (default on) and how recent an episode must be to be emailed (default 2 days) |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURITY`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `ALERT_SENDER`, `CONSOLE_URL` | Mail server for alerts (defaults deliver to Mailpit) and the console address used in email links |
 | `ASSISTANT_ENABLED`, `GOOGLE_API_KEY`, `ASSISTANT_MODEL`, `ASSISTANT_DATABASE_URL`, `DOCKER_ASSISTANT_DATABASE_URL` | Optional dashboard assistant (see [docs/assistant.md](docs/assistant.md)) |
@@ -281,6 +276,7 @@ without stopping transaction processing.
 | `GET /transactions`, `GET /transactions/{id}` | Clean transaction browsing, and source-ID resolution (duplicates and quarantine) |
 | `GET /transactions/{id}/features` | Processing state, quality flags and Feast features |
 | `GET /filters`, `GET /data/status` | Filter values, coverage, freshness |
+| `GET /live/status` | Processing progress and version stamps used by the dashboard to refresh changed panels |
 | `GET /anomalies`, `/anomalies/{id}`, `/anomalies/{id}/explanation` | AI-engine anomaly episodes and their grounded explanations |
 | `GET /model` | Selected model and held-out reference metrics; no live submission file |
 | `GET /detection/status`, `/transactions/{id}/detection` | Detection freshness and transaction inclusion in merchant-day inference |

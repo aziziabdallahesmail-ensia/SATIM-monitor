@@ -19,8 +19,9 @@ from functools import lru_cache
 import numpy as np
 import pandas as pd
 
-from . import anomaly_results, insights
+from . import anomaly_results, insights, live_results
 from .ml import config as ml_config
+from .schemas import ActivityFilters
 
 SIGNALS = ml_config.SIGNALS  # code -> (label, family, owner team)
 
@@ -58,8 +59,13 @@ def _f(value, digits: int = 2):
     return None if math.isnan(v) or math.isinf(v) else round(v, digits)
 
 
+def _scores():
+    live = live_results.current.get()
+    return live.activity_scores if live and not live.pinned else insights.scores()
+
+
 def bounds() -> dict:
-    s = insights.scores()
+    s = _scores()
     test = s[s.split == "test"]
     train = s[s.split == "train"]
     return {
@@ -81,6 +87,8 @@ def period(
     default is ``unsplit``: the evaluation period, or ``"all"`` for the whole dataset (the
     overview's "All data splits").
     """
+    if live := live_results.current.get():
+        return live.dates(start, end, split)
     b = bounds()
     if not start and not end:
         chosen = split or unsplit
@@ -113,6 +121,20 @@ def context(
     status: str | None = None,
 ) -> dict:
     """Same shape as the database ``Context`` so the console's filter bar works unchanged."""
+    if live := live_results.current.get():
+        result = live.db.context(
+            ActivityFilters(
+                start_date=start,
+                end_date=end,
+                merchant_category=category,
+                merchant_id=merchant,
+                source_split=split,
+                payment_channel=channel,
+                transaction_status=status,
+            )
+        ).model_dump(mode="json")
+        result["evaluated_through"] = live.cutoff
+        return result
     b = bounds()
     return {
         "version": "engine",
@@ -148,7 +170,7 @@ def _slice(
     split: str | None = None,
     merchants: set[str] | None = None,
 ):
-    s = insights.scores()
+    s = _scores()
     s = s[(s.date_str >= start) & (s.date_str <= end)]
     if category:
         s = s[s.merchant_category == category]
@@ -158,6 +180,12 @@ def _slice(
         s = s[s.split == split]
     if merchants is not None:
         s = s[s.merchant_id.isin(merchants)]
+    if live_results.current.get() and s.duplicated(["merchant_id", "date_str"]).any():
+        keys = ["merchant_id", "date_str"]
+        counts = ["n_tx", "n_acc", "n_dec", "amt_acc"]
+        totals = s.groupby(keys, as_index=False)[counts].sum()
+        s = s.sort_values("is_anomaly", ascending=False).drop_duplicates(keys).drop(columns=counts)
+        s = s.merge(totals, on=keys)
     return s
 
 
@@ -196,6 +224,8 @@ def merchants_with(
     start: str, end: str, channel: str | None = None, status: str | None = None
 ) -> set[str]:
     """Merchants with at least one transaction of this channel/status in the period."""
+    if live := live_results.current.get():
+        return live.merchants_with(start, end, channel, status)
     stamp = tuple(
         int((ml_config.DATA_DIR / n).stat().st_mtime) if (ml_config.DATA_DIR / n).is_file() else 0
         for n in TRANSACTION_FILES
@@ -231,7 +261,7 @@ def _comparison(cur: dict, prev_rows: pd.DataFrame, p_start: str, p_end: str) ->
     """
     prev_start, prev_end = previous(p_start, p_end)
     first = bounds()["first"]
-    available = prev_start >= first
+    available = not pd.isna(first) and prev_start >= first
     prev = _kpis(prev_rows) if available else None
     return {
         "current": cur,
@@ -241,7 +271,7 @@ def _comparison(cur: dict, prev_rows: pd.DataFrame, p_start: str, p_end: str) ->
             "available": available,
             "start_date": prev_start,
             "end_date": prev_end,
-            "data_start": first,
+            "data_start": None if pd.isna(first) else first,
         },
     }
 
@@ -256,6 +286,8 @@ def _change(cur: dict, prev: dict) -> dict:
 
 def _band(rows: pd.DataFrame, alpha: float) -> tuple[float, float, float]:
     """Expected count with a ±2σ band (negative-binomial variance mu + alpha·mu²)."""
+    if live_results.current.get() and rows.exp_n_tx.notna().sum() == 0:
+        return None, None, None
     mu = rows.exp_n_tx.fillna(0).to_numpy(float)
     sd = math.sqrt(float((mu + alpha * mu**2).sum()))
     exp = float(mu.sum())
@@ -272,6 +304,8 @@ def _read_activity(path: str, _mtime: int):
 
 
 def activity():
+    if live := live_results.current.get():
+        return live.activity
     path = insights._artifacts() / "insights" / "activity.json"
     if not path.is_file():
         raise ActivityUnavailable(
@@ -414,7 +448,26 @@ def overview(
         .sort_values("days", ascending=False)
     )
     systemic = insights._json(anomaly_results.INCIDENTS_FILE) or []
-    triage = insights.triage(date.fromisoformat(p_end))
+    live = live_results.current.get()
+    if live:
+        incident_ids = set(flagged.incident_id.dropna())
+        systemic = [item for item in systemic if item["incident_id"] in incident_ids]
+    try:
+        triage = insights.triage(date.fromisoformat(p_end))
+    except insights.InsightUnavailable:
+        triage = {"incidents": []}
+    situation = _situation(rows, p_end, systemic, p_start)
+    if live and (not live.cutoff or p_end > live.cutoff):
+        situation["details"].append(
+            "The intraday panel shows provisional results for the current day."
+        )
+        if not len(flagged):
+            situation["headline"] = (
+                "Confirmed results pending for this period"
+                if not live.cutoff or p_start > live.cutoff
+                else "No confirmed anomalies through the evaluated cutoff"
+            )
+    visible_episodes = set(flagged.episode_id.dropna())
     top = [
         {
             k: inc.get(k)
@@ -436,8 +489,10 @@ def overview(
         }
         for inc in triage["incidents"]
         if inc.get("end", "") >= p_start
+        and (not live or any(ep in visible_episodes for ep in inc.get("anomaly_ids", ())))
     ][:5]
     cur = _kpis(rows)
+    thresholds = (insights._insight("model_lab.json") or {}).get("thresholds", {})
     return {
         "context": context(p_start, p_end, category, merchant, split, channel, status),
         "transaction_scope": (
@@ -450,14 +505,14 @@ def overview(
             else None
         ),
         "kpis": _comparison(cur, prev_rows, p_start, p_end),
-        "situation": _situation(rows, p_end, systemic, p_start),
+        "situation": situation,
         "daily": daily,
         "map": {
             "days": days,
             "holidays": {d: holidays[d] for d in days if d in holidays},
             "rows": cells,
-            "threshold_open": ml_config.THRESHOLD_OPEN,
-            "threshold_extend": ml_config.THRESHOLD_EXTEND,
+            "threshold_open": thresholds.get("open", ml_config.THRESHOLD_OPEN),
+            "threshold_extend": thresholds.get("extend", ml_config.THRESHOLD_EXTEND),
         },
         "by_type": [
             {
@@ -560,6 +615,13 @@ def root_cause(start: date | None, end: date | None, day: date | None = None) ->
 
 
 # ------------------------------------------------------------------ merchants
+def _merchant_health(rows, merchant, end):
+    if live := live_results.current.get():
+        rows = live.scores[(live.scores.merchant_id == merchant) & (live.scores.date_str <= end)]
+    health = rows.health.dropna()
+    return _f(health.iloc[-1], 1) if len(health) else None
+
+
 def _status(health) -> str:
     if health is None:
         return "Unknown"
@@ -573,7 +635,7 @@ def merchants(start: date | None, end: date | None, category: str | None = None)
     out = []
     for m, g in rows.groupby("merchant_id"):
         g = g.sort_values("date_str")
-        health = _f(g.health.iloc[-1], 1)
+        health = _merchant_health(g, m, p_end)
         flagged = g[g.is_anomaly == 1]
         worst = flagged.loc[flagged.anomaly_score.idxmax()] if len(flagged) else None
         spark = dict(zip(g.date_str, g.n_tx.astype(int), strict=True))
@@ -609,7 +671,7 @@ def merchants(start: date | None, end: date | None, category: str | None = None)
 
 
 def merchant(merchant_id: str, start: date | None, end: date | None) -> dict | None:
-    if merchant_id not in set(insights.scores().merchant_id):
+    if merchant_id not in set(_scores().merchant_id):
         return None
     p_start, p_end = period(start, end)
     rows = _slice(p_start, p_end, merchant=merchant_id).sort_values("date_str")
@@ -619,15 +681,17 @@ def merchant(merchant_id: str, start: date | None, end: date | None) -> dict | N
     all_facts = insights.facts()
     daily = []
     for r in rows.itertuples():
-        mu = float(r.exp_n_tx) if not pd.isna(r.exp_n_tx) else 0.0
-        sd = math.sqrt(mu + alpha * mu * mu)
+        mu = _f(r.exp_n_tx, 4)
+        if mu is None and not live_results.current.get():
+            mu = 0.0
+        sd = math.sqrt(mu + alpha * mu * mu) if mu is not None else None
         daily.append(
             {
                 "date": r.date_str,
                 "actual": int(r.n_tx),
                 "expected": _f(mu, 1),
-                "low": _f(max(mu - 2 * sd, 0), 1),
-                "high": _f(mu + 2 * sd, 1),
+                "low": _f(max(mu - 2 * sd, 0), 1) if sd is not None else None,
+                "high": _f(mu + 2 * sd, 1) if sd is not None else None,
                 "flagged": int(r.is_anomaly),
                 "score": _f(r.anomaly_score, 1),
                 "signal": _signal_label(r.signal) if r.is_anomaly else None,
@@ -678,7 +742,7 @@ def merchant(merchant_id: str, start: date | None, end: date | None) -> dict | N
     except ActivityUnavailable:
         pass
     cur = _kpis(rows)
-    health = _f(rows.health.iloc[-1], 1) if len(rows) else None
+    health = _merchant_health(rows, merchant_id, p_end)
     return {
         "context": context(p_start, p_end),
         "merchant_id": merchant_id,
@@ -735,7 +799,17 @@ def value_case() -> dict:
     naive = ((ev.get("alternatives") or {}).get("A1_naive_3sigma") or {}).get("train") or {}
     held = sel.get("official_test_oof") or {}
     b = bounds()
-    rows = _slice(b["test_start"], b["test_end"])
+    if live := live_results.current.get():
+        if live.scores.empty:
+            raise insights.InsightUnavailable("Waiting for the first completed detection run.")
+        observed = live.scores[live.scores.split == "live"]
+        if observed.empty:
+            raise insights.InsightUnavailable("Waiting for the first evaluated live period.")
+        first, last = observed.date_str.min(), observed.date_str.max()
+        b["test_start"], b["test_end"] = first, last
+        rows = _slice(first, last, split="live")
+    else:
+        rows = _slice(b["test_start"], b["test_end"])
     flagged = rows[rows.is_anomaly == 1]
     all_facts = insights.facts()
     impacts = [

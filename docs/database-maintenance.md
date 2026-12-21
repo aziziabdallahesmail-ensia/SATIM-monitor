@@ -28,7 +28,7 @@ Run commands from the repository root using the existing private `.env`:
    repository. Leave the feature worker running so it can drain correction events.
 
    ```bash
-   docker compose stop profiling detection
+   docker compose stop profiling detection intraday insights
    umask 077
    backup_dir=$(mktemp -d /tmp/technocraft-amount-repair.XXXXXX)
    docker compose exec -T postgres sh -c \
@@ -81,7 +81,7 @@ Run commands from the repository root using the existing private `.env`:
    workers; wait for profiling and detection to complete their new runs:
 
    ```bash
-   docker compose start backend profiling detection
+   docker compose start backend profiling detection intraday insights
    docker compose exec -T backend \
      uv run --frozen --no-dev --no-sync technocraft status
    ```

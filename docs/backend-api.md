@@ -165,6 +165,8 @@ is undefined. `previous_period` makes the comparison dates explicit.
 | `GET /anomalies/{id}` | One immutable run-scoped episode (`{run_uuid}:EP-0001`); 404 if unknown |
 | `GET /anomalies/{id}/explanation` | Grounded EN/FR explanation of the episode's peak day; 404 if unknown |
 | `GET /model` | Selected model and held-out reference metrics; `submission: null` in live database mode |
+| `GET /live/status` | Authenticated polling state for payment processing, confirmed detection, the current intraday snapshot, supplemental insights, profiling and replay |
+| `GET /detection/intraday` | Provisional merchant activity for the current Algiers or replay day, with observed counts, time-matched expectations, signal and freshness. Accepts the activity filters |
 | `GET /detection/status` | Detection heartbeat, pending work, target/completed cutoff, run UUID and reference review count |
 | `GET /transactions/{source_id}/detection` | Inclusion state and the completed merchant-day result, when evaluated |
 | `GET /model/lab` | Model card bundle: detector importance, benchmark, evaluation, holdout, selection, cleaning report |
@@ -172,7 +174,7 @@ is undefined. `previous_period` makes the comparison dates explicit.
 | `GET /anomalies/{id}/xai` | Per day of the episode: exact Shapley values of the 0–100 engine score (they add up to it), decision trace, normal ranges, expected-value breakdown, holiday counterfactual, detector evidence, TreeSHAP of the Isolation Forest when exported with `shap` |
 | `GET /triage` | Incidents (network or merchant) ranked by `priority = 100 × (0.35 impact + 0.25 urgency + 0.20 confidence + 0.10 breadth + 0.10 actionability)`; `as_of=YYYY-MM-DD` replays the queue with data up to that day |
 | `GET /network/incidents` | Network incidents (channel, hour window, rejection rates, member merchants) and merchants flagged per day |
-| `GET /forecast` | `target=n_tx|amt_acc`, optional `merchant_id`: 4-week history, 7-day P10/P50/P90, TreeSHAP drivers, backtest, metrics, look-ahead alerts. HTTP 503 `insight_unavailable` until a full engine run has written `artifacts/insights/forecast_*.json` |
+| `GET /forecast` | `target=n_tx|amt_acc`, optional `merchant_id`: 4-week history, 7-day P10/P50/P90, TreeSHAP drivers, backtest, metrics, look-ahead alerts. HTTP 503 `insight_unavailable` until the first forecast publishes for that target |
 | `GET /ops/overview` | `start_date`, `end_date`, `merchant_category` (default: evaluation period). Situation, KPIs vs previous equal-length period, network activity vs expected, merchants × days anomaly map, anomalies by type, rejection rate by channel, top-5 triage priorities. Engine results only |
 | `GET /ops/root-cause` | `start_date`, `end_date`, optional `day`: rejection rate channel × day, activity vs usual category × day, channel × hour of the worst (or given) day, merchants flagged per day |
 | `GET /ops/merchants` | `start_date`, `end_date`, `merchant_category`: health directory (health, status, sparkline, unusual days, latest problem) |
@@ -181,7 +183,12 @@ is undefined. `previous_period` makes the comparison dates explicit.
 | `GET /ops/value-case` | Measured inputs of the value calculator: incidents observed, impact per incident, detection recall/precision of the engine and of a 3-sigma rule |
 | `GET /merchants/{id}/brief` | Last 28 days vs previous 28: KPIs, health, rating, episodes with grounded summaries, outlook, follow-up |
 
-All insight endpoints read the stored engine run in `backend/artifacts/` only and never query the database. With live detection (`DETECTION_RESULTS_SOURCE=database`) anomaly ids come from the database; the frontend then passes `merchant_id`, `start` and `end` to `/anomalies/{id}/xai`, which matches the stored run's days by merchant and date.
+In database mode, the insight endpoints serve published detection and supplemental results
+from PostgreSQL. Episode explanations, detailed XAI and root-cause queries resolve the
+episode's run ID. Forecasts include their generation time and use the latest successful
+publication for the requested target. Snapshot-scoped sections may return 503 while
+their first result is pending. In explicit artifact mode, insight endpoints read the
+stored evaluation run.
 
 Summary KPIs are transaction count, total amount, average amount, active merchant
 count, accepted count, declined count, and declined rate. Trends and breakdowns

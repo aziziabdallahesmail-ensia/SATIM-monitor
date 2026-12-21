@@ -1,21 +1,27 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query"
 import { ActivityIcon, BanknoteIcon, ChevronRightIcon, FilterIcon, PercentIcon, StoreIcon } from "lucide-react"
+import { useState } from "react"
 import { Link } from "react-router"
 
 import { PageHeader } from "@/components/app-shell"
+import { IntradayPanel } from "@/components/intraday-panel"
 import { ExportReportButton } from "@/components/export-report-dialog"
 import { FilterBar } from "@/components/filter-bar"
 import { compareWith, KpiCard } from "@/components/kpi"
 import { GlowCard } from "@/components/motion"
 import { ExpectedChart, ExpectedLegend } from "@/components/ops-charts"
 import { ErrorState, StaleBanner } from "@/components/states"
+import { TransactionSheet } from "@/components/transaction-sheet"
+import { StatusBadge } from "@/components/badges"
+import { useLiveStatus } from "@/hooks/use-live-refresh"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Skeleton } from "@/components/ui/skeleton"
 import { useApi } from "@/lib/auth"
 import { useFilterLink, useFilters } from "@/lib/filters"
-import { displayKey, fmtBigAmount, fmtDate, fmtInt, fmtMoney, fmtPercent } from "@/lib/format"
+import { displayKey, fmtBigAmount, fmtDate, fmtDateTime, fmtInt, fmtMoney, fmtPercent, humanize } from "@/lib/format"
+import type { ActivityFilters } from "@/lib/types"
 import type { OverviewData } from "@/lib/ops-types"
 import { cn } from "cn"
 
@@ -38,17 +44,20 @@ const STATUS_COLOR: Record<string, string> = {
 function SituationBanner({ data }: { data: OverviewData }) {
   const link = useFilterLink()
   const level = LEVEL[data.situation.level]
-  const detail = data.situation.details[0]
+  const details = data.situation.details
+  const { evaluated_through, filters } = data.context
+  const awaiting = evaluated_through !== undefined &&
+    (!evaluated_through || Boolean(filters.start_date && evaluated_through < filters.start_date))
   return (
     <GlowCard index={0}>
       <CardContent className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
         <div className="flex min-w-0 flex-col gap-1">
           <span className="inline-flex items-center gap-2 text-sm font-semibold">
             <span className="size-2.5 rounded-full" style={{ background: level.color }} aria-hidden />
-            {level.title}
+            {awaiting ? "Confirmed detection" : level.title}
           </span>
           <p className="text-lg font-semibold tracking-tight">{data.situation.headline}</p>
-          {detail && <p className="text-sm text-muted-foreground">{detail}</p>}
+          {details.map((detail) => <p key={detail} className="text-sm text-muted-foreground">{detail}</p>)}
         </div>
         <Button size="sm" variant="outline" nativeButton={false} render={<Link to={link("/triage")} />} className="shrink-0">
           Triage queue
@@ -61,14 +70,14 @@ function SituationBanner({ data }: { data: OverviewData }) {
 
 function Kpis({ data }: { data: OverviewData }) {
   const { current: c, previous: p, change, comparison } = data.kpis
-  const prev = `previous ${fmtInt(data.map.days.length)} days`
+  const prev = "previous period"
   const cmp = (v: number | null | undefined, text: () => string) => compareWith(comparison, v, () => `${prev}: ${text()}`, fmtDate)
   return (
     <section className="grid grid-cols-2 gap-4 lg:grid-cols-4" aria-label="Key indicators">
       <KpiCard index={1} icon={ActivityIcon} label="Transactions" value={c.transactions} format={fmtInt} {...cmp(change.transactions, () => fmtInt(p?.transactions))} />
       <KpiCard index={2} icon={BanknoteIcon} label="Accepted value" value={c.accepted_value} format={(v) => `${fmtBigAmount(v)} DZD`} {...cmp(change.accepted_value, () => `${fmtBigAmount(p?.accepted_value)} DZD`)} goodDirection="up" />
       <KpiCard index={3} icon={PercentIcon} label="Rejection rate" value={c.rejection_rate} format={(v) => fmtPercent(v)} {...cmp(change.rejection_rate, () => fmtPercent(p?.rejection_rate))} goodDirection="down" hint="Share of payments rejected by the network or the bank." />
-      <KpiCard index={4} icon={StoreIcon} label="Merchants with problems" value={c.merchants_affected} format={fmtInt} {...cmp(change.merchants_affected, () => fmtInt(p?.merchants_affected))} goodDirection="down" hint="Merchants with at least one day flagged as unusual by the AI engine." />
+      <KpiCard index={4} icon={StoreIcon} label="Merchants with confirmed anomalies" value={data.context.evaluated_through === null ? null : c.merchants_affected} format={fmtInt} {...cmp(change.merchants_affected, () => fmtInt(p?.merchants_affected))} goodDirection="down" hint="Merchants with at least one day flagged as unusual by the AI engine." />
     </section>
   )
 }
@@ -90,7 +99,9 @@ function NeedsAttention({ data }: { data: OverviewData }) {
       </CardHeader>
       <CardContent>
         {open.length === 0 ? (
-          <p className="py-6 text-center text-sm text-muted-foreground">Nothing open: no incident needs action right now.</p>
+          <p className="py-6 text-center text-sm text-muted-foreground">
+            {data.context.evaluated_through === null ? "Waiting for the first completed detection run." : "No confirmed open incidents in this period."}
+          </p>
         ) : (
           <ul className="flex flex-col divide-y">
             {open.map((p) => (
@@ -152,6 +163,80 @@ function ScopeNote({ scope }: { scope: NonNullable<OverviewData["transaction_sco
   )
 }
 
+function ProcessingStatus() {
+  // The shell owns polling. This observer consumes the same cached status.
+  const status = useLiveStatus(false, false)
+  const data = status.data
+  if (!data) return null
+  const { ingestion, detection, replay } = data
+  return (
+    <div className="flex flex-wrap items-center gap-x-5 gap-y-2 rounded-lg border px-4 py-3 text-sm">
+      <span>Processing <strong>{humanize(ingestion.ingestion_worker ?? "waiting")}</strong></span>
+      {ingestion.processed && <span>Processed {fmtDateTime(ingestion.processed)}</span>}
+      {ingestion.published && <span>Published {fmtDateTime(ingestion.published)}</span>}
+      <span>
+        {detection.mode === "artifacts" ? "Saved evaluation results" :
+          detection.completed_through ? `Evaluated through ${fmtDate(detection.completed_through)} (Algiers)` :
+          "Waiting for the first completed detection run"}
+      </span>
+      {detection.mode === "database" && detection.pending && detection.completed_through && (
+        <span className="text-muted-foreground">Updated detection pending</span>
+      )}
+      {replay && <strong>{humanize(replay.phase)} · {fmtInt(replay.cursor)} / {fmtInt(Number(replay.total))} replayed</strong>}
+    </div>
+  )
+}
+
+function RecentTransactions({ filters }: { filters: ActivityFilters }) {
+  const api = useApi()
+  const link = useFilterLink()
+  const [selected, setSelected] = useState<number | null>(null)
+  const query = useQuery({
+    queryKey: ["recent-transactions", filters],
+    queryFn: ({ signal }) => api.transactions(filters, {
+      sort_by: "transaction_id", order: "desc", limit: 10,
+    }, signal),
+  })
+  return (
+    <GlowCard index={7} className="xl:col-span-7">
+      <CardHeader>
+        <CardTitle>Recent transactions</CardTitle>
+        <CardDescription>Latest payments processed in this view</CardDescription>
+        <CardAction>
+          <Button variant="ghost" size="sm" nativeButton={false} render={<Link to={link("/transactions")} />}>
+            View all <ChevronRightIcon data-icon="inline-end" />
+          </Button>
+        </CardAction>
+      </CardHeader>
+      <CardContent>
+        <StaleBanner query={query} />
+        {query.isPending && <Skeleton className="h-44" />}
+        {query.isError && !query.data && <ErrorState error={query.error} onRetry={() => query.refetch()} compact />}
+        {query.data?.items.length === 0 && <p className="py-4 text-sm text-muted-foreground">No processed payments match these filters.</p>}
+        {query.data && (
+          <ul className="divide-y">
+            {query.data.items.map((tx) => (
+              <li key={tx.transaction_id}>
+                <button type="button" onClick={() => setSelected(tx.transaction_id)}
+                  className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 py-2 text-left text-sm hover:bg-muted/40">
+                  <span className="flex-1">
+                    <strong>{tx.merchant_id}</strong>
+                    <span className="block text-xs text-muted-foreground">{fmtDateTime(tx.timestamp)} · {displayKey(tx.payment_channel)}</span>
+                  </span>
+                  <StatusBadge status={tx.transaction_status} />
+                  <span className="font-mono tabular-nums">{fmtMoney(tx.amount)}</span>
+                  <ChevronRightIcon className="size-4 text-muted-foreground" />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </CardContent>
+      <TransactionSheet id={selected} onClose={() => setSelected(null)} />
+    </GlowCard>
+  )
+}
+
 export function DashboardPage() {
   const api = useApi()
   const { filters } = useFilters()
@@ -170,6 +255,8 @@ export function DashboardPage() {
       >
         <FilterBar context={d?.context} />
       </PageHeader>
+      <ProcessingStatus />
+      <IntradayPanel filters={filters} />
       <StaleBanner query={query} />
       {query.isPending ? (
         <div className="flex flex-col gap-5">
@@ -186,8 +273,9 @@ export function DashboardPage() {
             <SituationBanner data={d} />
             <Kpis data={d} />
             <section className="grid grid-cols-1 gap-5 xl:grid-cols-12">
-              <NeedsAttention data={d} />
               <NetworkExpected data={d} />
+              <NeedsAttention data={d} />
+              <RecentTransactions filters={d.context.filters} />
             </section>
           </div>
         )

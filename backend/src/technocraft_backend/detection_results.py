@@ -6,9 +6,10 @@ from datetime import UTC, datetime
 from fastapi import HTTPException
 from sqlalchemy import text
 
+from . import intraday_results
 from .detection_inputs import completed_day
 from .ml import config as ml_config
-from .schemas import filter_values
+from .schemas import ActivityFilters, filter_values
 
 
 def first(session, query, **params):
@@ -35,13 +36,45 @@ def target_day(session, settings):
     return completed_day(grace_seconds=settings.detection_grace_seconds)
 
 
-def status(session, settings):
-    run = latest(session, settings.version)
-    revision = first(
+def live_status(session, settings):
+    stamps = first(
         session,
-        "select * from pipeline.detection_revisions where version=:version",
+        "select "
+        "(select max(id) from public.training_transactions) as received, "
+        "(select max(processed_at) from pipeline.transaction_results "
+        "where version=:version) as processed, "
+        "(select max(published_at) from pipeline.cleaned_transactions "
+        "where version=:version and published_at is not null) as published, "
+        "(select max(id) from pipeline.profiling_runs where version=:version) as profiling, "
+        "(select max(published_at) from pipeline.detection_insights i "
+        "join pipeline.detection_runs r "
+        "on r.id=i.run_id where r.version=:version "
+        "and i.kind in ('forecast_n_tx','forecast_amt_acc','rootcause')) as insights, "
+        "(select case when heartbeat_at < now() - interval '30 seconds' then 'stale' "
+        "else state end from pipeline.worker_state where consumer_group=:group "
+        "and version=:version) as ingestion_worker",
         version=settings.version,
+        group=settings.consumer_group,
     )
+    detection = status(session, settings, include_reference_updates=False)
+    replay = None
+    if settings.simulation_id:
+        replay = first(
+            session,
+            "select phase,cursor,completed_through,current_day,config->>'total' as total "
+            "from simulation.run where id=:id",
+            id=settings.simulation_id,
+        )
+    return {
+        "ingestion": dict(stamps),
+        "detection": detection,
+        "replay": dict(replay) if replay else None,
+        "intraday": intraday_results.snapshot(session, settings, metadata_only=True, replay=replay),
+    }
+
+
+def status(session, settings, *, include_reference_updates=True):
+    run = latest(session, settings.version)
     worker = first(
         session,
         "select * from pipeline.worker_state where consumer_group=:group",
@@ -53,27 +86,40 @@ def status(session, settings):
         version=settings.version,
     )
     target = target_day(session, settings)
-    pending = (
-        revision is None
-        or run is None
-        or revision["revision"] > run["revision"]
-        or (target is not None and run["cutoff"] < target)
-    )
+    pending = run is None or (target is not None and run["cutoff"] < target)
+    if run and target and reference and not pending:
+        pending = first(
+            session,
+            "select exists(select 1 from public.training_transactions t "
+            "join pipeline.detection_receipts r on r.source_id=t.id and r.version=:version "
+            "where t.source_split='live' and t.transaction_day>:train "
+            "and t.transaction_day<=:target "
+            "and not exists(select 1 from pipeline.detection_coverage c "
+            "where c.run_id=:run and c.source_id=t.id)) as pending",
+            version=settings.version,
+            target=target,
+            train=reference["cutoff"],
+            run=run["id"],
+        )["pending"]
     alive = (
         worker is not None
         and worker["state"] != "stopped"
         and (datetime.now(UTC) - worker["heartbeat_at"]).total_seconds()
         <= max(90, settings.detection_interval_seconds * 2)
     )
-    reference_updates = first(
-        session,
-        "select count(*) as n from public.training_transactions t join "
-        "pipeline.detection_references r "
-        "on r.version=:version where t.source_split<>'test' and t.id not in "
-        "(select unnest(source_ids) from pipeline.detection_references where version=:version) "
-        "and (t.source_split='train' or t.transaction_date::date<=r.cutoff)",
-        version=settings.version,
-    )["n"]
+    reference_updates = (
+        first(
+            session,
+            "select count(*) as n from public.training_transactions t join "
+            "pipeline.detection_references r "
+            "on r.version=:version where t.source_split<>'test' and t.id not in "
+            "(select unnest(source_ids) from pipeline.detection_references where version=:version) "
+            "and (t.source_split='train' or t.transaction_date::date<=r.cutoff)",
+            version=settings.version,
+        )["n"]
+        if include_reference_updates
+        else None
+    )
     return {
         "mode": settings.detection_results_source,
         "state": (
@@ -91,7 +137,9 @@ def status(session, settings):
         "completed_at": run["completed_at"] if run else None,
         "training_cutoff": reference["cutoff"] if reference else None,
         "reference_checksum": reference["checksum"] if reference else None,
-        "reference_update_required": int(reference_updates),
+        "reference_update_required": int(reference_updates)
+        if reference_updates is not None
+        else None,
         "unit": "merchant_day",
         "timezone": "Africa/Algiers",
     }
@@ -136,14 +184,7 @@ def transaction(session, settings, source_id):
             run=run["id"],
             id=source_id,
         )
-        revision = first(
-            session,
-            "select revision from pipeline.detection_revisions where version=:version",
-            version=settings.version,
-        )
-        if coverage and (
-            settings.simulation_id or not revision or revision["revision"] <= run["revision"]
-        ):
+        if coverage:
             state = coverage["state"]
     day = None
     if state == "evaluated" and run:
@@ -163,6 +204,17 @@ def transaction(session, settings, source_id):
                 "episode_id": p.get("episode_id"),
                 "signal": p.get("signal"),
             }
+    intraday = None
+    if source["source_split"] == "live" and state in ("pending", "awaiting_day_close"):
+        prediction = intraday_results.snapshot(
+            session,
+            settings,
+            ActivityFilters(
+                merchant_id=source["merchant_id"], start_date=source["day"], end_date=source["day"]
+            ),
+        )
+        if prediction["state"] not in ("outside_period", "disabled"):
+            intraday = prediction
     return {
         "transaction_id": source_id,
         "state": state,
@@ -171,6 +223,7 @@ def transaction(session, settings, source_id):
         "day": source["day"],
         "run_id": str(run["id"]) if run else None,
         "result": day,
+        "intraday": intraday,
     }
 
 
@@ -183,13 +236,47 @@ def list_anomalies(session, version, filters, anomaly_type=None, level=None, lim
     for key, value in (
         ("merchant_id", filters.merchant_id),
         ("merchant_category", filters.merchant_category),
-        ("source_split", filters.source_split),
         ("anomaly_type", anomaly_type),
         ("criticality", level),
     ):
         if values := filter_values(value):
-            conditions.append(f"payload->>'{key}'=any(:{key})")
+            conditions.append(f"e.payload->>'{key}'=any(:{key})")
             params[key] = values
+    if splits := filter_values(filters.source_split):
+        # An episode can start in training and continue into live days.
+        params["source_split"] = splits
+        day_window = ""
+        if filters.start_date:
+            day_window += " and d.day>=:start"
+        if filters.end_date:
+            day_window += " and d.day<=:end"
+        conditions.append(
+            "(e.payload->>'source_split'=any(:source_split) or exists("
+            "select 1 from pipeline.detection_days d where d.run_id=e.run_id "
+            "and d.merchant_id=e.merchant_id and d.day between e.start_date and e.end_date "
+            "and d.payload->>'episode_id'=e.id "
+            "and (case when d.payload->>'split'='test' then 'live' "
+            "else d.payload->>'split' end)=any(:source_split)"
+            f"{day_window}))"
+        )
+    if isinstance(filters.payment_channel, str) or isinstance(filters.transaction_status, str):
+        # A merchant-day score covers the whole merchant. Scope by matching merchants.
+        scope = ["c.version=:version", "c.merchant_id=e.merchant_id"]
+        params["version"] = version
+        for key in ("payment_channel", "transaction_status"):
+            if accepted := filter_values(getattr(filters, key)):
+                scope.append(f"c.categories->>'{key}'=any(:{key})")
+                params[key] = accepted
+        for field, operator, param in (("start_date", ">=", "start"), ("end_date", "<=", "end")):
+            if date_value := getattr(filters, field):
+                scope.append(f"c.transaction_day{operator}:{param}")
+                params[param] = date_value
+        if splits := filter_values(filters.source_split):
+            scope.append("c.source_split=any(:source_split)")
+            params["source_split"] = splits
+        conditions.append(
+            f"exists(select 1 from pipeline.cleaned_transactions c where {' and '.join(scope)})"
+        )
     if filters.start_date:
         conditions.append("end_date>=:start")
         params["start"] = filters.start_date
@@ -198,11 +285,11 @@ def list_anomalies(session, version, filters, anomaly_type=None, level=None, lim
         params["end"] = filters.end_date
     where = " and ".join(conditions)
     total = first(
-        session, f"select count(*) as n from pipeline.detection_episodes where {where}", **params
+        session, f"select count(*) as n from pipeline.detection_episodes e where {where}", **params
     )["n"]
     rows = session.execute(
         text(
-            f"select payload from pipeline.detection_episodes where {where} "
+            f"select payload from pipeline.detection_episodes e where {where} "
             "order by score desc,start_date,id limit :limit offset :offset"
         ),
         params,

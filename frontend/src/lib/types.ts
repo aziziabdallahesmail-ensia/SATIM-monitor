@@ -224,11 +224,53 @@ export interface DetectionStatus {
   worker_state: string | null
   error_code: string | null
   completed_through: string | null
-  target_cutoff: string
+  target_cutoff: string | null
   completed_at: string | null
   run_id: string | null
   training_cutoff: string | null
   reference_update_required: number
+}
+
+export interface IntradayAssessment {
+  merchant_id: string
+  merchant_category: string | null
+  state: "scored" | "insufficient_history"
+  signal: "DROP_VOLUME" | "SURGE_VOLUME" | "SPIKE_DECLINED" | null
+  count: number
+  declined: number
+  reference_days: number
+  expected_count: number | null
+  expected_rejection_rate: number | null
+}
+
+export interface IntradayStatus {
+  id?: string | null
+  day?: string | null
+  evaluated_through?: string | null
+  state: "waiting" | "current" | "ingestion_delayed" | "stale" | "outside_period" | "disabled"
+}
+
+export interface IntradaySnapshot extends IntradayStatus {
+  items: IntradayAssessment[]
+}
+
+export interface LiveStatus {
+  ingestion: {
+    received: number | null
+    processed: string | null
+    published: string | null
+    ingestion_worker: string | null
+    profiling: number | null
+    insights: string | null
+  }
+  detection: Omit<DetectionStatus, "reference_update_required">
+  intraday?: IntradayStatus
+  replay: {
+    phase: string
+    cursor: number
+    total: string
+    current_day: string | null
+  } | null
 }
 
 export interface TransactionDetection {
@@ -242,6 +284,7 @@ export interface TransactionDetection {
   unit: "merchant_day"
   day: string | null
   run_id: string | null
+  intraday?: IntradaySnapshot | null
   result: {
     score: number
     is_anomaly: boolean
@@ -575,6 +618,7 @@ export interface ForecastData {
   target_label: string
   merchant_id: string | null
   origin: string | null
+  generated_at?: string | null
   members: string[] | null
   metrics: Record<string, unknown> | null
   importance: { feature: string; label: string; mean_abs: number }[] | null

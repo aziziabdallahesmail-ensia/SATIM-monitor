@@ -33,7 +33,7 @@ and detection views after `technocraft setup` on an existing installation.
 
 The worker polls every `DETECTION_INTERVAL_SECONDS` (default 60). It evaluates through the
 previous Algiers calendar day, after `DETECTION_GRACE_SECONDS` (default 300) past midnight.
-A calendar advance triggers a run even without transactions. Merchant timelines contain
+A calendar advance triggers a run even without transactions. New payments from an open day feed the separate intraday scorer described below. Merchant timelines contain
 zero rows from onboarding through that cutoff, including the initial historical-to-current
 gap. Partial current-day transactions wait for day close. Late arrivals after the training
 cutoff trigger a new full-history run, preserving shared systemic context and episode continuity.
@@ -52,6 +52,33 @@ models, seeds and threshold selection. Forecasting is disabled. Runtime executio
 the official prediction CSV or model-report artifacts. Full eligible history is refitted using
 the existing training rules; this favors fidelity over incremental training efficiency.
 
+## Intraday predictions
+
+The `intraday` Compose service checks published, deduplicated live payments every minute.
+It compares the elapsed Algiers day with the same clock window on up to eight prior
+matching weekdays. It skips known anomalies, configured holidays and reference days
+with incomplete ingestion or no network activity. A merchant needs five comparable
+days. Volume drop, volume surge and rejection spike signals are provisional and can
+change on the next check. An idle merchant can still be evaluated as time advances.
+
+If the connector or feature worker falls behind, the dashboard shows an ingestion
+delay and retains the last same-day prediction. The confirmed daily detector still
+supplies episodes, forecasts, PDF anomaly figures and critical emails.
+
+## Main dashboard
+
+`database` is the default results source. PostgreSQL supplies the dashboard's actual
+payment counts and values. Completed detection runs supply expected levels, health,
+anomaly episodes, network incidents, and run-specific explanations. The console
+polls `GET /live/status` every two seconds by default when visible and refreshes
+the affected panels when a worker publishes data. Its date filters remain in effect.
+
+The `insights` service publishes the latest seven-day quantile LightGBM forecasts
+and business root-cause explanations. It uses completed database runs and publishes
+each result independently. Forecasts show their generation time and can lag the
+current detection run. Published results and explanation links are scoped to the
+detection run that produced them.
+
 ## Recovery, API and rollback
 
 A session advisory lock permits one supervisor per preprocessing version. The supervisor emits
@@ -61,7 +88,8 @@ completion revision publish in one transaction. Arrivals during a run retain a n
 revision. Prior successful runs remain readable; episode URLs include their run UUID.
 
 - `GET /detection/status`: worker health, target and completed cutoffs, pending work and reference reviews.
-- `GET /transactions/{id}/detection`: `pending`, `awaiting_day_close`, `evaluated`,
+- `GET /detection/intraday`: the latest filtered provisional snapshot, with its evaluation time and ingestion state.
+- `GET /transactions/{id}/detection`: optional same-day intraday context plus confirmed evaluation state. States include `pending`, `awaiting_day_close`, `evaluated`,
   `excluded_model_input`, `reference_update_required` or `evaluation_only`, plus merchant-day context.
 - `/anomalies`, episode details/explanations and `/model` read the latest successful database run.
   Previous run-specific episode links remain valid. No result silently falls back to CSV.
