@@ -9,7 +9,6 @@ import { Toaster } from "@/components/ui/sonner"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { ApiError } from "@/lib/api"
 import { AuthProvider } from "@/lib/auth"
-import { SimulationApp } from "@/pages/simulation"
 
 // After a redeploy, an open tab still references the old build's page chunks,
 // which no longer exist. Reload once to pick up the new build instead of
@@ -46,16 +45,12 @@ createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <ThemeProvider defaultTheme="dark" storageKey="satim.theme">
       <QueryClientProvider client={queryClient}>
-        {import.meta.env.VITE_SIMULATION === "true" ? (
-          <SimulationApp />
-        ) : (
-          <AuthProvider>
-            <TooltipProvider>
-              <App />
-              <Toaster richColors position="bottom-right" />
-            </TooltipProvider>
-          </AuthProvider>
-        )}
+        <AuthProvider>
+          <TooltipProvider>
+            <App />
+            <Toaster richColors position="bottom-right" />
+          </TooltipProvider>
+        </AuthProvider>
       </QueryClientProvider>
     </ThemeProvider>
   </StrictMode>

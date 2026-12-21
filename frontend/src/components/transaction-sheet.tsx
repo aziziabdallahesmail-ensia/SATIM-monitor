@@ -10,6 +10,7 @@ import * as React from "react"
 import { Link } from "react-router"
 
 import { QualityFlags, StatusBadge } from "@/components/badges"
+import { IntradayReadout } from "@/components/intraday-panel"
 import { ResizeHandle, usePanelWidth } from "@/components/panel-resize"
 import { ErrorState } from "@/components/states"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -345,16 +346,14 @@ export function TransactionSheet({
                       Verdict unavailable right now.
                     </p>
                   )}
-                  {detection.data && (
+                  {detection.data?.intraday ? (
+                    <IntradayReadout data={detection.data.intraday} />
+                  ) : detection.data && (
                     <Badge variant="outline">
-                      {humanize(detection.data.state)}
+                      {detection.data.state === "awaiting_day_close"
+                        ? "Prediction pending"
+                        : humanize(detection.data.state)}
                     </Badge>
-                  )}
-                  {detection.data?.state === "awaiting_day_close" && (
-                    <p className="mt-2 text-sm">
-                      The day is evaluated shortly after midnight (Algiers
-                      time).
-                    </p>
                   )}
                   {detection.data?.result && (
                     <p className="mt-2 text-sm">

@@ -115,6 +115,7 @@ class ReportData:
     anomalies: AnomalyList | None = None
     anomaly_levels: dict[str, int] = field(default_factory=dict)
     anomaly_types: dict[str, int] = field(default_factory=dict)
+    evaluated_through: date | None = None
 
     @property
     def context(self) -> Context:
@@ -1202,6 +1203,14 @@ def anomalies_section(data: ReportData) -> list:
     page = data.anomalies
     f = data.context.filters
     notes = []
+    if data.evaluated_through and data.evaluated_through < f.end_date:
+        notes.append(
+            p(
+                f"Confirmed results through {fmt_day(data.evaluated_through)} (Algiers). "
+                "Activity after that date is awaiting detection.",
+                "note",
+            )
+        )
     if f.payment_channel or f.transaction_status:
         # Episodes are merchant-days: they cannot be split by channel or transaction status.
         notes.append(

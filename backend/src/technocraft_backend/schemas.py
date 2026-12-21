@@ -306,6 +306,26 @@ class MerchantDayDetection(Schema):
     signal: str | None
 
 
+class IntradayAssessment(Schema):
+    merchant_id: str
+    merchant_category: str | None
+    state: Literal["scored", "insufficient_history"]
+    signal: Literal["DROP_VOLUME", "SURGE_VOLUME", "SPIKE_DECLINED"] | None
+    count: int
+    declined: int
+    reference_days: int
+    expected_count: float | None = None
+    expected_rejection_rate: float | None = None
+
+
+class IntradaySnapshot(Schema):
+    id: str | None = None
+    state: Literal["waiting", "current", "ingestion_delayed", "stale", "outside_period", "disabled"]
+    day: date | None = None
+    evaluated_through: datetime | None = None
+    items: list[IntradayAssessment] = Field(default_factory=list)
+
+
 class TransactionDetection(Schema):
     transaction_id: int
     state: Literal[
@@ -321,3 +341,4 @@ class TransactionDetection(Schema):
     day: date | None
     run_id: str | None
     result: MerchantDayDetection | None
+    intraday: IntradaySnapshot | None = None
