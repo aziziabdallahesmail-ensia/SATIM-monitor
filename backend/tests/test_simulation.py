@@ -44,7 +44,7 @@ def test_bad_csv_is_rejected_without_exposing_values(tmp_path):
     assert "private-card-value" not in str(error.value)
 
 
-def test_simulation_routes_are_opt_in_and_block_offline_results():
+def test_replay_exposes_authenticated_main_routes_and_blocks_external_actions():
     settings = Settings(
         database_url="postgresql://unused/unused", api_token="simulation-test-token"
     )
@@ -61,8 +61,11 @@ def test_simulation_routes_are_opt_in_and_block_offline_results():
             "/insights/status",
             "/anomalies/1/xai",
             "/model",
+            "/live/status",
         ):
-            assert client.get(path).status_code == 404
+            assert client.get(path).status_code == 401
+        assert client.get("/alerts/status").status_code == 404
+        assert client.post("/assistant/ask", json={}).status_code == 404
 
 
 @pytest.fixture

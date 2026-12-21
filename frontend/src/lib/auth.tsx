@@ -7,13 +7,14 @@ import * as React from "react"
 import { useQueryClient } from "@tanstack/react-query"
 
 import { ApiError, createApi, onUnauthorized, type Api } from "@/lib/api"
+import { replay } from "@/lib/replay"
 import type { Operator } from "@/lib/types"
 
-const STORAGE_KEY = "satim.operator-token"
+const STORAGE_KEY = replay ? `satim.operator-token.${replay.id}` : "satim.operator-token"
 
 function readStoredToken(): string | null {
   try {
-    return sessionStorage.getItem(STORAGE_KEY) ?? localStorage.getItem(STORAGE_KEY)
+    return sessionStorage.getItem(STORAGE_KEY) ?? (replay ? null : localStorage.getItem(STORAGE_KEY))
   } catch {
     return null
   }
@@ -23,7 +24,7 @@ function storeToken(token: string | null, remember = false) {
   try {
     sessionStorage.removeItem(STORAGE_KEY)
     localStorage.removeItem(STORAGE_KEY)
-    if (token) (remember ? localStorage : sessionStorage).setItem(STORAGE_KEY, token)
+    if (token) (remember && !replay ? localStorage : sessionStorage).setItem(STORAGE_KEY, token)
   } catch {
     // Storage unavailable (private mode): the session lives in memory only.
   }

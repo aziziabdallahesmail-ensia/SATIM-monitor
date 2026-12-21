@@ -41,6 +41,7 @@ import {
   SidebarTrigger,
 } from "@/components/ui/sidebar"
 import { useAuth } from "@/lib/auth"
+import { leaveReplay, replay } from "@/lib/replay"
 import { rememberView, useScreenLink } from "@/lib/filters"
 
 const NAV = [
@@ -129,7 +130,7 @@ export function AppShell() {
           <SidebarGroup>
             <SidebarGroupLabel>Platform</SidebarGroupLabel>
             <SidebarGroupContent>
-              <NavItems items={SYSTEM_NAV} />
+              <NavItems items={replay ? SYSTEM_NAV.filter((item) => item.to !== "/alerts") : SYSTEM_NAV} />
             </SidebarGroupContent>
           </SidebarGroup>
         </SidebarContent>
@@ -159,12 +160,17 @@ export function AppShell() {
           <Separator orientation="vertical" className="mr-1 data-[orientation=vertical]:h-5" />
           <FreshnessIndicator />
           <div className="ml-auto flex items-center gap-1.5">
-            <AssistantPanel />
+            {replay ? <Button variant="outline" size="sm" onClick={leaveReplay}>Exit replay</Button> : <AssistantPanel />}
             <RefreshControls />
             <ThemeToggle />
           </div>
         </header>
         <main className="mx-auto flex w-full max-w-[110rem] min-w-0 flex-1 flex-col gap-5 p-3 md:p-7" id="main">
+          {replay && (
+            <div className="rounded-lg border border-primary/30 bg-primary/5 px-4 py-2 text-sm" role="status">
+              CSV replay · Isolated transaction data
+            </div>
+          )}
           <Outlet />
         </main>
       </SidebarInset>

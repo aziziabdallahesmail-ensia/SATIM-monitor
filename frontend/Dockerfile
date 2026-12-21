@@ -4,8 +4,6 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN --mount=type=cache,id=technocraft-npm,target=/root/.npm npm ci --no-audit --no-fund
 COPY . .
-ARG VITE_SIMULATION=false
-ENV VITE_SIMULATION=$VITE_SIMULATION
 RUN npm run build
 
 # Stage 2: serve it with nginx, which also proxies /api/* to the backend service.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launch a disposable, browser-controlled replay. Requires Python 3.12 and Docker Compose."""
+"""Launch a disposable, command-line controlled replay. Requires Python 3.12 and Docker Compose."""
 
 import argparse
 import functools
@@ -126,7 +126,8 @@ def cleanup(run_id):
             "image",
             "rm",
             f"technocraft-simulation-backend:{run_id}",
-            f"technocraft-simulation-frontend:{run_id}",
+            f"technocraft-simulation-profiling:{run_id}",
+            f"technocraft-simulation-frontend:{run_id}",  # Cleanup for older manifests.
         ],
         env=docker_env(),
         stdout=subprocess.DEVNULL,
@@ -140,7 +141,7 @@ def cleanup(run_id):
 def request(base, token, path, body=None):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(
-        base + "/api/" + path,
+        base + "/" + path,
         data=data,
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
     )
@@ -158,7 +159,8 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--days", type=int)
     parser.add_argument("--port", type=int, default=0)
-    parser.add_argument("--auto-start", action="store_true")
+    parser.add_argument("--auto-start", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--console-url", default="http://127.0.0.1:8080")
     parser.add_argument("--auto-close", action="store_true")
     parser.add_argument("--startup-timeout", type=int, default=300)
     parser.add_argument("--initial-timeout", type=int, default=600)
@@ -170,6 +172,9 @@ def main():
         cleanup(args.cleanup)
         return 0
     validate_delays(args.min_delay, args.max_delay)
+    console = args.console_url.rstrip("/")
+    if not re.fullmatch(r"http://(?:127\.0\.0\.1|localhost):[0-9]{1,5}", console):
+        raise ValueError("Console URL must be a local HTTP origin with an explicit port")
     if (
         not 0 <= args.port <= 65535
         or min(args.startup_timeout, args.initial_timeout, args.barrier_timeout, args.model_timeout)
@@ -220,7 +225,8 @@ def main():
         directory / "session.env",
         f"SIMULATION_ID={run_id}\n"
         f"SIMULATION_PASSWORD={password}\nSIMULATION_TOKEN={token}\n"
-        f"SIMULATION_DIRECTORY={directory}\nSIMULATION_PORT={args.port}\n",
+        f"SIMULATION_DIRECTORY={directory}\nSIMULATION_PORT={args.port}\n"
+        f"SIMULATION_CONSOLE_ORIGIN={console}\n",
     )
     stopping = False
 
@@ -241,7 +247,7 @@ def main():
         print(f"Build/startup log: {directory / 'startup.log'}", flush=True)
         with (directory / "startup.log").open("w") as log:
             process = subprocess.Popen(
-                [*command, "build", "runner", "frontend"], env=docker_env(), stdout=log, stderr=log
+                [*command, "build", "runner", "profiling"], env=docker_env(), stdout=log, stderr=log
             )
             last = 0
             while process.poll() is None:
@@ -270,17 +276,17 @@ def main():
                 raise RuntimeError("ServiceStartupFailed")
         port = (
             subprocess.check_output(
-                [*command, "port", "frontend", "80"], env=docker_env(), text=True, timeout=15
+                [*command, "port", "backend", "8000"], env=docker_env(), text=True, timeout=15
             )
             .strip()
             .rsplit(":", 1)[1]
         )
         base = f"http://127.0.0.1:{port}"
         print(
-            f"Simulation console: {base}\nLogin token file: {directory / 'operator-token'}",
+            f"Open the main dashboard: {console}/?replay={run_id}.{port}\nLogin token file: {directory / 'operator-token'}",
             flush=True,
         )
-        print("Use Start in the browser. End session or Ctrl+C removes temporary data.", flush=True)
+        print("Replay starts when ready. Ctrl+C removes its temporary data.", flush=True)
         previous = None
         ready_deadline = time.monotonic() + args.initial_timeout + 30
         last_ok = time.monotonic()
@@ -300,7 +306,7 @@ def main():
                 break
             if phase == "initializing" and time.monotonic() > ready_deadline:
                 raise TimeoutError("TrainingInitializationTimeout")
-            if phase == "ready" and args.auto_start:
+            if phase == "ready" and state["requested"] != "start":
                 request(base, token, "simulation/control", {"action": "start"})
             summary = (phase, state["cursor"], state["completed_through"])
             if summary != previous:

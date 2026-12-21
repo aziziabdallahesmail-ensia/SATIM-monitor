@@ -1,6 +1,7 @@
 """Replay coordinator; imports real CDC/Feast/detection components without copying them."""
 
 import json
+import logging
 import os
 import random
 import signal
@@ -20,8 +21,11 @@ from .db import ROOT, Store
 from .detection_features import DetectionFeatures
 from .detection_inputs import source_snapshot
 from .detection_worker import cycle
+from .intraday import LOCAL_TIME, publish_snapshot
 from .monitoring import kafka_lag
 from .simulation_input import FIELDS, load_input, validate_delays
+
+logger = logging.getLogger(__name__)
 
 
 class ReplayStopped(Exception):
@@ -160,6 +164,14 @@ def run():
             if time.monotonic() > deadline:
                 raise TimeoutError("IngestionBarrierTimeout")
 
+    def score_intraday(checkpoint):
+        drain(config["barrier_timeout"])
+        control_point()
+        try:
+            publish_snapshot(store, settings, now=checkpoint)
+        except Exception as exc:
+            logger.warning("Replay intraday scoring failed (%s)", type(exc).__name__)
+
     thread = None
     try:
         with psycopg.connect(settings.database_url, autocommit=True) as lease:
@@ -195,7 +207,13 @@ def run():
             last_day = rows[-1]["stamp"].date()
             while day <= last_day:
                 update(store, run_id, phase="streaming", current_day=day)
+                day_start = datetime.combine(day, daytime(), LOCAL_TIME)
+                next_hour = day_start + timedelta(hours=1)
                 while index < len(rows) and rows[index]["stamp"].date() == day:
+                    stamp = rows[index]["stamp"].replace(tzinfo=LOCAL_TIME)
+                    while next_hour <= stamp:
+                        score_intraday(next_hour)
+                        next_hour += timedelta(hours=1)
                     remaining = rng.uniform(config["min_delay"], config["max_delay"])
                     while remaining > 0:
                         control_point()
@@ -214,6 +232,9 @@ def run():
                             shutdown.wait(0.5)
                             control_point()
                     index += 1
+                while next_hour.date() == day:
+                    score_intraday(next_hour)
+                    next_hour += timedelta(hours=1)
                 update(store, run_id, phase="draining")
                 drain(config["barrier_timeout"])
                 control_point()

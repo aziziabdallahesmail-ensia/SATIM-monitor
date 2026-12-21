@@ -16,6 +16,7 @@ x-backend: &backend
     FEAST_USAGE: "False"
     ALERTS_ENABLED: "false"
     ASSISTANT_ENABLED: "false"
+    CORS_ORIGINS: ${SIMULATION_CONSOLE_ORIGIN:?}
     SATIM_ARTIFACT_DIR: /session/artifacts
     SATIM_OUTPUT_DIR: /tmp/simulation-outputs
   volumes:
@@ -105,6 +106,7 @@ services:
   backend:
     <<: *backend
     command: [technocraft, serve, --host, 0.0.0.0]
+    ports: ["127.0.0.1:${SIMULATION_PORT:-0}:8000"]
     depends_on:
       initialize: {condition: service_completed_successfully}
     healthcheck:
@@ -113,15 +115,22 @@ services:
       timeout: 3s
       retries: 30
 
-  frontend:
-    image: technocraft-simulation-frontend:${SIMULATION_ID:?}
-    build:
-      context: ./frontend
-      args:
-        VITE_SIMULATION: "true"
-    ports: ["127.0.0.1:${SIMULATION_PORT:-0}:80"]
+  insights:
+    <<: *backend
+    command: [technocraft, insights-worker]
     depends_on:
-      backend: {condition: service_healthy}
+      initialize: {condition: service_completed_successfully}
+
+  profiling:
+    <<: *backend
+    image: technocraft-simulation-profiling:${SIMULATION_ID:?}
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      target: profiling
+    command: [technocraft, profile-worker]
+    depends_on:
+      initialize: {condition: service_completed_successfully}
 
 volumes:
   postgres-data:

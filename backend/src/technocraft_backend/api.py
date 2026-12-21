@@ -75,18 +75,12 @@ def create_app(
 
         @app.middleware("http")
         async def simulation_boundary(request, call_next):
-            # Saved insight/report routes can expose future evaluation results.
+            # Replay uses the standard read API on an isolated database.
             path = request.url.path
-            if not (
-                path.startswith("/simulation/")
-                or path in ("/healthz", "/auth/me", "/pipeline/status", "/detection/status")
-                or path.startswith("/anomalies")
-                and "/xai" not in path
-                and "/root-cause" not in path
+            if path.startswith(("/assistant", "/alerts")) or (
+                request.method not in ("GET", "HEAD", "OPTIONS") and path != "/simulation/control"
             ):
-                return JSONResponse(
-                    status_code=404, content={"detail": "Unavailable in simulation"}
-                )
+                return JSONResponse(status_code=404, content={"detail": "Unavailable in replay"})
             response = await call_next(request)
             response.headers["Cache-Control"] = "no-store"
             return response
@@ -101,6 +95,7 @@ def create_app(
             allow_origins=list(settings.cors_origins),
             allow_methods=["GET", "POST", "PATCH", "DELETE"],
             allow_headers=["Authorization", "Content-Type"],
+            expose_headers=["Content-Disposition"],
         )
 
     @app.exception_handler(SQLAlchemyError)

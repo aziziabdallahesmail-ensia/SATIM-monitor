@@ -6,6 +6,7 @@
 import * as React from "react"
 import { useLocation, useSearchParams } from "react-router"
 
+import { replay } from "@/lib/replay"
 import type { ActivityFilters, SourceSplit } from "@/lib/types"
 
 export const FILTER_KEYS = [
@@ -102,7 +103,7 @@ export function useFilterLink() {
 // Each screen remembers its own filters (for this browser tab). Sidebar and
 // breadcrumb navigation restore them; drill-down links (useFilterLink) instead
 // carry the current context to the next screen on purpose.
-const VIEW_KEY = "satim.view:"
+const VIEW_KEY = replay ? `satim.view:${replay.id}:` : "satim.view:"
 
 export function rememberView(pathname: string, search: string) {
   try {

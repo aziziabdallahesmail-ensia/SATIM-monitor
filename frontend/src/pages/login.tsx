@@ -10,6 +10,7 @@ import { Input } from "@/components/ui/input"
 import { NetworkBackdrop } from "@/components/motion"
 import { ApiError } from "@/lib/api"
 import { useAuth } from "@/lib/auth"
+import { leaveReplay, replay } from "@/lib/replay"
 
 export function LoginPage() {
   const { signIn, status, expired } = useAuth()
@@ -57,7 +58,7 @@ export function LoginPage() {
         </div>
         <Card className="bg-card/85 backdrop-blur-md" style={{ ["--i" as string]: 1 }}>
           <CardHeader className="text-center">
-            <CardTitle className="text-xl">Operator sign-in</CardTitle>
+            <CardTitle className="text-xl">{replay ? "Replay sign-in" : "Operator sign-in"}</CardTitle>
             <CardDescription>Payment activity monitoring is restricted to authorised SATIM operators.</CardDescription>
           </CardHeader>
           <CardContent>
@@ -95,17 +96,18 @@ export function LoginPage() {
                       {visible ? <EyeOffIcon /> : <EyeIcon />}
                     </Button>
                   </div>
-                  <FieldDescription>The backend API token configured by your administrator (API_TOKEN).</FieldDescription>
+                  <FieldDescription>{replay ? "Enter the temporary token from the file printed by the replay launcher." : "The backend API token configured by your administrator (API_TOKEN)."}</FieldDescription>
                   {error && <FieldError>{error}</FieldError>}
                 </Field>
-                <label className="flex items-center gap-2 text-sm">
+                {!replay && <label className="flex items-center gap-2 text-sm">
                   <input type="checkbox" className="size-4 accent-primary" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
                   Keep me signed in on this device
-                </label>
+                </label>}
                 <Button type="submit" disabled={busy || token.trim().length === 0} className="h-11 w-full text-sm font-semibold">
                   {busy && <LoaderIcon data-icon="inline-start" className="animate-spin" />}
                   Sign in
                 </Button>
+                {replay && <Button type="button" variant="ghost" onClick={leaveReplay}>Return to live monitoring</Button>}
               </FieldGroup>
             </form>
           </CardContent>
