@@ -1,0 +1,56 @@
+name: Repository checks
+
+on: [push, pull_request]
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    env:
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      NUMBA_NUM_THREADS: "1"
+      FEAST_USAGE: "False"
+      TEST_DATABASE_URL: postgresql://postgres:local-ci@localhost:5432/technocraft_test_ci?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.20.0
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            frontend/tools/openapi/package-lock.json
+      - name: Start isolated PostgreSQL
+        run: |
+          docker run -d --rm --name technocraft-ci-db -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_DB=technocraft_test_ci -e POSTGRES_PASSWORD=local-ci \
+            postgres:16.6 -c wal_level=logical
+          for attempt in $(seq 1 30); do
+            docker exec technocraft-ci-db pg_isready -h localhost -U postgres && exit 0
+            sleep 1
+          done
+          exit 1
+      - name: Check Python
+        working-directory: backend
+        run: |
+          uv sync --frozen --extra profiling
+          uv run --no-sync ruff check src tests
+          uv run --no-sync ruff format --check src tests
+          uv run --no-sync pytest -q -m 'not e2e and not ml and not detection'
+      - name: Check the console and generated contracts
+        working-directory: frontend
+        run: |
+          npm ci
+          npm ci --prefix tools/openapi
+          npm run api:check
+          npm run lint
+          npm test
+          npm run build
+      - name: Smoke-test the production console in Chromium
+        working-directory: backend
+        run: uv run --no-sync python ../frontend/tests/browser_smoke.py
+      - name: Check Compose and official data
+        run: |
+          docker compose --env-file .env.example config --quiet
+          git diff --exit-code -- data backend/artifacts backend/outputs
