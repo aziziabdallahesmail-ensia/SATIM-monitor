@@ -309,12 +309,20 @@ def _bounds() -> tuple[str, str]:
 def triage(as_of: date | None = None) -> dict:
     from .ml.extensions.triage import PRIORITY_WEIGHTS, build_incidents
 
-    if scores().empty and live_results.current.get():
-        raise InsightUnavailable("Waiting for the first completed detection run.")
-    first, last = _bounds()
+    live = live_results.current.get()
+    if live:
+        bounds = live.run_bounds()
+        if not bounds["first"]:
+            raise InsightUnavailable("Waiting for the first completed detection run.")
+        first, last = (bounds[key].isoformat() for key in ("first", "last"))
+    else:
+        first, last = _bounds()
     day = min(max(as_of.isoformat(), first), last) if as_of else last
     systemic = _json(anomaly_results.INCIDENTS_FILE) or []
-    incidents = build_incidents(scores(), facts(), systemic, pd.Timestamp(day))
+    rows = live.flagged_through(day) if live else scores()
+    incidents = build_incidents(
+        rows, facts() if not rows.empty else {}, systemic, pd.Timestamp(day)
+    )
     for inc in incidents:
         inc["official_type"] = _incident_type(
             next(iter(inc.get("episodes") or []), ""), inc["signal"]
@@ -622,11 +630,24 @@ def forecast(target: str = "n_tx", merchant_id: str | None = None) -> dict:
             "python -m technocraft_backend.ml.pipeline.forecast_only`, "
             "then rebuild the backend."
         )
-    s = scores()
     if record:
-        s = live_results.LiveResults(live.db, {"id": record["run_id"], "cutoff": None}).scores
-    last = s.date.max()
-    hist = s[s.date > last - pd.Timedelta(days=28)]
+        origin = live_results.LiveResults(
+            live.db, {"id": record["run_id"], "cutoff": None}, pinned=True
+        )
+        last = origin.run_bounds()["last"]
+        hist = (
+            origin.scoped_scores(
+                start=(last - pd.Timedelta(days=27)).isoformat(),
+                end=last.isoformat(),
+                merchant=merchant_id,
+            )
+            if last
+            else origin.scoped_scores(merchant=merchant_id)
+        )
+    else:
+        s = scores()
+        last = s.date.max()
+        hist = s[s.date > last - pd.Timedelta(days=28)]
     labels = fc.get("feature_labels", {})
     metrics = fc.get("metrics") or {}
     margin = float(metrics.get("conformal_margin") or 0.0)
@@ -754,6 +775,7 @@ def forecast(target: str = "n_tx", merchant_id: str | None = None) -> dict:
         "horizon": _horizon_diagnostics(bt_all, margin) if len(bt_all) else [],
         "selection": None if live else _forecast_selection(target),
         "generated_at": record["published_at"] if record else None,
+        "stale": bool(record and live and record["run_id"] != live.run_id),
         "scope_metrics": scope_metrics,
         "alerts": alerts,
     }

@@ -6,6 +6,8 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
+from . import response_schemas
+
 
 class Control(BaseModel):
     action: Literal["start", "pause", "resume", "stop", "end"]
@@ -32,11 +34,18 @@ def simulation_router(settings, store, authenticate):
     secured = [Depends(authenticate)]
     run_id = settings.simulation_id
 
-    @router.get("/info")
+    @router.get(
+        "/info", response_model=response_schemas.ReplayInfo, response_model_exclude_unset=True
+    )
     def info():
         return {"enabled": True, "run_id": run_id}
 
-    @router.get("/status", dependencies=secured)
+    @router.get(
+        "/status",
+        response_model=response_schemas.ReplayStatus,
+        response_model_exclude_unset=True,
+        dependencies=secured,
+    )
     def status():
         with store.connection() as conn:
             conn.execute("set transaction isolation level repeatable read")
@@ -61,7 +70,12 @@ def simulation_router(settings, store, authenticate):
             ).fetchone()
         return {**row, "counts": counts, "unit": "merchant_day", "timezone": "Africa/Algiers"}
 
-    @router.post("/control", dependencies=secured)
+    @router.post(
+        "/control",
+        response_model=response_schemas.ReplayControl,
+        response_model_exclude_unset=True,
+        dependencies=secured,
+    )
     def control(body: Control):
         allowed = {
             "start": {"ready", "streaming", "draining", "scoring"},
@@ -87,7 +101,12 @@ def simulation_router(settings, store, authenticate):
             )
         return {"requested": body.action}
 
-    @router.get("/overview", dependencies=secured)
+    @router.get(
+        "/overview",
+        response_model=response_schemas.ReplayOverview,
+        response_model_exclude_unset=True,
+        dependencies=secured,
+    )
     def overview():
         with store.connection() as conn:
             days = conn.execute(
@@ -148,7 +167,12 @@ def simulation_router(settings, store, authenticate):
             "metrics": {**metrics, **model_metrics, **flags},
         }
 
-    @router.get("/transactions", dependencies=secured)
+    @router.get(
+        "/transactions",
+        response_model=response_schemas.ReplayTransactions,
+        response_model_exclude_unset=True,
+        dependencies=secured,
+    )
     def transactions(
         offset: int = Query(0, ge=0),
         limit: int = Query(50, ge=1, le=200),
@@ -205,7 +229,12 @@ def simulation_router(settings, store, authenticate):
             )
         return {"items": rows}
 
-    @router.get("/merchant-days", dependencies=secured)
+    @router.get(
+        "/merchant-days",
+        response_model=response_schemas.ReplayMerchantDays,
+        response_model_exclude_unset=True,
+        dependencies=secured,
+    )
     def merchant_days(merchant_id: str | None = None, model_run_id: str | None = None):
         import uuid
 

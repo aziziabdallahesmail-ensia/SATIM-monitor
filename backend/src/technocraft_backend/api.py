@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 
+from . import response_schemas
 from .alerts_routes import alerts_router
 from .analytics import AnalyticsDatabase
 from .assistant import AssistantService
@@ -116,11 +117,20 @@ def create_app(
     async def unexpected_error(request, exc):
         return JSONResponse(status_code=500, content={"detail": "Internal server error"})
 
-    @app.get("/healthz")
+    @app.get(
+        "/healthz",
+        response_model=response_schemas.HealthResponse,
+        response_model_exclude_unset=True,
+    )
     def health():
         return {"status": "ok"}
 
-    @app.get("/pipeline/status", dependencies=[Depends(authenticate)])
+    @app.get(
+        "/pipeline/status",
+        response_model=response_schemas.PipelineStatus,
+        response_model_exclude_unset=True,
+        dependencies=[Depends(authenticate)],
+    )
     def status():
         try:
             result = database.status(settings.version)
@@ -160,14 +170,24 @@ def create_app(
         except Exception:
             raise HTTPException(status_code=503, detail="Pipeline status unavailable") from None
 
-    @app.get("/features/schema", dependencies=[Depends(authenticate)])
+    @app.get(
+        "/features/schema",
+        response_model=response_schemas.FeatureSchema,
+        response_model_exclude_unset=True,
+        dependencies=[Depends(authenticate)],
+    )
     def schema():
         try:
             return database.artifact(settings.version).schema()
         except Exception:
             raise HTTPException(status_code=503, detail="Feature schema unavailable") from None
 
-    @app.get("/transactions/{transaction_id}/features", dependencies=[Depends(authenticate)])
+    @app.get(
+        "/transactions/{transaction_id}/features",
+        response_model=response_schemas.TransactionFeatures,
+        response_model_exclude_unset=True,
+        dependencies=[Depends(authenticate)],
+    )
     def transaction(transaction_id: int):
         try:
             result = database.transaction_result(settings.version, transaction_id)

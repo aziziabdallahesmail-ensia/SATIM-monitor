@@ -42,6 +42,21 @@ class MerchantProfile(Schema):
     context: Context | None = None
 
 
+class ProfilingConfig(Schema):
+    algorithm: str | None = None
+    window_days: int | None = None
+    normalization: str | None = None
+    random_state: int | None = None
+    n_init: int | None = None
+    max_iter: int | None = None
+    max_iter_barycenter: int | None = None
+    sakoe_chiba_radius: int | None = None
+    min_clusters: int | None = None
+    max_clusters: int | None = None
+    min_cluster_members: int | None = None
+    implementation_version: int | None = None
+
+
 class ProfilingRunInfo(Schema):
     id: int
     version: str
@@ -56,7 +71,7 @@ class ProfilingRunInfo(Schema):
     latest_day_provisional: bool
     silhouette_score: float | None = None
     candidate_scores: dict[str, float] = Field(default_factory=dict)
-    config: dict
+    config: ProfilingConfig
 
 
 class ClusterSummary(Schema):

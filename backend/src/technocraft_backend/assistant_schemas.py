@@ -63,14 +63,34 @@ class Evidence(BaseModel):
     truncated: bool = False
 
 
+class AssistantFreshness(BaseModel):
+    version: str | None = None
+    coverage_start: str | None = None
+    coverage_end: str | None = None
+    latest_transaction_at: str | None = None
+    last_published_at: str | None = None
+    pending_publications: int | None = None
+    last_processed_at: str | None = None
+    worker_heartbeat_at: str | None = None
+    worker_state: str | None = None
+    detection_run_id: str | None = None
+    detection_completed_through: str | None = None
+    detection_completed_at: str | None = None
+
+
+class EvidenceLink(BaseModel):
+    label: str
+    href: str
+
+
 class AssistantReply(BaseModel):
     status: Literal["answered", "refused", "clarification", "no_data"]
     language: Language
     answer: str
     scope: str = ""
     evidence: list[Evidence] = Field(default_factory=list)
-    freshness: dict = Field(default_factory=dict)
-    links: list[dict[str, str]] = Field(default_factory=list)
+    freshness: AssistantFreshness = Field(default_factory=AssistantFreshness)
+    links: list[EvidenceLink] = Field(default_factory=list)
 
 
 class AssistantStatus(BaseModel):

@@ -111,6 +111,18 @@ def test_intraday_revision_and_api_keep_confirmed_results_separate(store, artifa
         assert len(revised["items"]) == 1
         assert revised["items"][0]["count"] == 1  # duplicate and later hour both excluded
         assert "masked_pan" not in str(revised)
+        overview = client.get(
+            "/ops/overview/summary",
+            params={
+                "start_date": day.isoformat(),
+                "end_date": day.isoformat(),
+                "merchant_id": "MER-999",
+            },
+        )
+        assert overview.status_code == 200, overview.text
+        hourly = overview.json()["hourly"]
+        assert hourly["evaluated_through"] == revised["evaluated_through"]
+        assert sum(row["actual"] for row in hourly["hours"]) == 1
         source_id = payment[2]
         detail = client.get(f"/transactions/{source_id}/detection").json()
         assert detail["result"] is None

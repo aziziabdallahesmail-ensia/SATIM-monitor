@@ -73,6 +73,21 @@ class LiveResults:
         frame["split"] = frame.split.replace({"test": "live"})
         return frame
 
+    def flagged_through(self, end):
+        rows = self.rows(
+            "select payload from pipeline.detection_days where run_id=:run "
+            "and day<=cast(:day as date) and payload->>'is_anomaly'='1' "
+            "order by day,merchant_id",
+            day=end,
+        )
+        return score_frame([r["payload"] for r in rows])
+
+    def run_bounds(self):
+        return self.rows(
+            "select min(day) as first,max(day) as last "
+            "from pipeline.detection_days where run_id=:run"
+        ).one()
+
     @cached_property
     def episodes(self):
         rows = self.rows("select payload,facts from pipeline.detection_episodes where run_id=:run")
@@ -102,24 +117,66 @@ class LiveResults:
 
     def forecast_record(self, target):
         return self.rows(
-            "select i.* from pipeline.detection_insights i join pipeline.detection_runs r "
+            "select i.*,r.cutoff from pipeline.detection_insights i join pipeline.detection_runs r "
             "on r.id=i.run_id where r.version=:version and r.state='completed' and i.kind=:kind "
             "order by r.completed_at desc,r.id desc limit 1",
             kind=f"forecast_{target}",
         ).first()
 
+    @property
+    def metrics_source(self):
+        if self.db.settings.use_incremental_aggregates:
+            return "pipeline.merchant_hourly_metrics"
+        return """(
+            select version,transaction_day as day,merchant_id,source_split,
+                   coalesce(categories->>'merchant_category','Unknown') as category,
+                   coalesce(categories->>'payment_channel','Unknown') as channel,
+                   coalesce(categories->>'transaction_status','Unknown') as status,
+                   extract(hour from timezone('Africa/Algiers',event_timestamp))::int as hour,
+                   1 as payments,amount
+            from pipeline.cleaned_transactions
+        ) as payment_metrics"""
+
+    @property
+    def daily_source(self):
+        if self.db.settings.use_incremental_aggregates:
+            return "pipeline.merchant_daily_metrics"
+        return self.metrics_source
+
     @cached_property
     def activity_scores(self):
-        """Use canonical payments for actuals, and the completed run for model fields."""
+        return self.scoped_scores()
+
+    def scoped_scores(self, start=None, end=None, merchant=None, split=None):
+        """Join grouped canonical actuals with only the requested merchant-days."""
+        start = start or "0001-01-01"
+        end = end or "9999-12-31"
+        params = {"start": start, "end": end, "merchant": merchant, "split": split}
+        scope = (
+            " and day between cast(:start as date) and cast(:end as date)"
+            " and (cast(:merchant as text) is null or merchant_id=:merchant)"
+        )
+        score_rows = self.rows(
+            "select payload from pipeline.detection_days where run_id=:run" + scope,
+            **params,
+        )
+        scores = score_frame([r["payload"] for r in score_rows])
+        scores["split"] = scores.split.replace({"test": "live"})
+        if split:
+            scores = scores[scores.split == split]
+        if self.pinned:
+            return scores
         rows = self.rows(
-            "select merchant_id,transaction_day::text as date_str,source_split as split, "
-            "min(categories->>'merchant_category') as merchant_category,count(*) as n_tx, "
-            "count(*) filter(where lower(categories->>'transaction_status')='accepted') as n_acc, "
-            "count(*) filter(where lower(categories->>'transaction_status')='declined') as n_dec, "
-            "coalesce(sum(amount) filter("
-            "where lower(categories->>'transaction_status')='accepted'),0) as amt_acc "
-            "from pipeline.cleaned_transactions where version=:version and source_split<>'test' "
-            "group by merchant_id,transaction_day,source_split"
+            "select merchant_id,day::text as date_str,source_split as split, "
+            "min(category) as merchant_category,sum(payments)::bigint as n_tx, "
+            "coalesce(sum(payments) filter(where lower(status)='accepted'),0)::bigint as n_acc, "
+            "coalesce(sum(payments) filter(where lower(status)='declined'),0)::bigint as n_dec, "
+            "coalesce(sum(amount) filter(where lower(status)='accepted'),0) as amt_acc "
+            f"from {self.daily_source} where version=:version and source_split<>'test'"
+            + scope
+            + " and (cast(:split as text) is null or source_split=:split)"
+            " group by merchant_id,day,source_split",
+            **params,
         )
         actuals = pd.DataFrame(
             list(rows),
@@ -136,7 +193,7 @@ class LiveResults:
         )
         keys = ["merchant_id", "date_str", "split"]
         counts = ["n_tx", "n_acc", "n_dec", "amt_acc"]
-        frame = self.scores.drop(columns=counts).merge(
+        frame = scores.drop(columns=counts).merge(
             actuals, on=keys, how="outer", suffixes=("", "_actual")
         )
         frame["merchant_category"] = frame.merchant_category_actual.combine_first(
@@ -149,6 +206,9 @@ class LiveResults:
 
     @cached_property
     def activity(self):
+        return self.scoped_activity()
+
+    def scoped_activity(self, start="0001-01-01", end="9999-12-31", merchant=None):
         if self.pinned:
             data = self.insight("activity")
             if data is None:
@@ -163,16 +223,16 @@ class LiveResults:
                 pd.DataFrame(merchant["rows"], columns=merchant["columns"]),
             )
         records = self.rows(
-            "select merchant_id,transaction_day::text as day, "
-            "extract(hour from timezone('Africa/Algiers',event_timestamp))::int as hour, "
-            "categories->>'payment_channel' as channel, "
-            "count(*) as n, "
-            "count(*) filter("
-            "where lower(categories->>'transaction_status')='accepted') as accepted, "
-            "count(*) filter("
-            "where lower(categories->>'transaction_status')='declined') as declined "
-            "from pipeline.cleaned_transactions where version=:version and source_split<>'test' "
-            "group by merchant_id,transaction_day,3,4"
+            "select merchant_id,day::text,hour,channel,sum(payments)::bigint as n,"
+            "coalesce(sum(payments) filter(where lower(status)='accepted'),0)::bigint as accepted,"
+            "coalesce(sum(payments) filter(where lower(status)='declined'),0)::bigint as declined "
+            f"from {self.metrics_source} where version=:version and source_split<>'test' "
+            "and day between cast(:start as date) and cast(:end as date) "
+            "and (cast(:merchant as text) is null or merchant_id=:merchant) "
+            "group by merchant_id,day,hour,channel",
+            start=start,
+            end=end,
+            merchant=merchant,
         )
         data = pd.DataFrame(
             list(records),
@@ -199,14 +259,24 @@ class LiveResults:
             )
         )
 
+    def bounds(self, split=None):
+        return self.rows(
+            "select min(first) as first, max(last) as last from ("
+            "select min(day) as first,max(day) as last from pipeline.detection_days "
+            "where run_id=:run and (cast(:split as text) is null or "
+            "(case when payload->>'split'='test' then 'live' else payload->>'split' end)=:split) "
+            f"union all select min(day),max(day) from {self.daily_source} "
+            "where version=:version and not :pinned and source_split<>'test' "
+            "and (cast(:split as text) is null or source_split=:split)) periods",
+            pinned=self.pinned,
+            split=split,
+        ).one()
+
     def dates(self, start=None, end=None, split=None):
-        dates = self.scores if self.pinned else self.activity_scores
-        if split:
-            dates = dates[dates.split == split]
+        bounds = self.bounds(split)
         if not end:
-            if not dates.empty:
-                end = pd.Timestamp(dates.date_str.max()).date()
-            else:
+            end = bounds["last"]
+            if end is None:
                 context = self.db.context(ActivityFilters(source_split=split))
                 end = context.coverage.end_date or datetime.now(LOCAL_TIME).date()
             if not split and not self.db.settings.simulation_id:
@@ -215,8 +285,8 @@ class LiveResults:
                 end = max(start, end)
         if not start:
             start = end - timedelta(days=29)
-            if not dates.empty:
-                start = min(end, max(start, pd.Timestamp(dates.date_str.min()).date()))
+            if bounds["first"]:
+                start = min(end, max(start, bounds["first"]))
         try:
             filters = ActivityFilters(start_date=start, end_date=end, source_split=split)
         except ValidationError:

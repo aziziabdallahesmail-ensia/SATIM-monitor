@@ -1,9 +1,16 @@
 """Operator-facing monitoring routes. Anomaly routes serve the AI engine's stored results."""
 
+import asyncio
+import csv
 from datetime import UTC, date, datetime
-from typing import Annotated, Any, Literal
+from functools import lru_cache
+from io import StringIO
+from threading import Lock
+from time import monotonic
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
+from fastapi.responses import StreamingResponse
 from pydantic import Field
 
 from . import (
@@ -14,6 +21,7 @@ from . import (
     live_results,
     operations,
     reports,
+    response_schemas,
 )
 from .analytics import Analytics
 from .schemas import (
@@ -41,6 +49,14 @@ from .schemas import (
     TransactionList,
     Trends,
 )
+
+
+def csv_line(values, writer, buffer):
+    writer.writerow(values)
+    content = buffer.getvalue()
+    buffer.seek(0)
+    buffer.truncate(0)
+    return content
 
 
 class TrendQuery(ActivityFilters):
@@ -153,10 +169,61 @@ def monitoring_router(settings, database, authenticate):
     def transaction_context(transaction_id: Annotated[int, Path(gt=0)], db: service):
         return db.transaction_context(transaction_id)
 
-    @router.get("/live/status")
-    def live_status(db: service, response: Response):
+    status_lock = Lock()
+    status_cached = None
+    status_expires = 0.0
+
+    def read_status():
+        nonlocal status_cached, status_expires
+        with status_lock:
+            if status_cached is None or monotonic() >= status_expires:
+                with database.session() as session:
+                    status_cached = response_schemas.LiveStatus.model_validate(
+                        detection_results.live_status(session, settings)
+                    )
+                status_expires = monotonic() + 1
+            return status_cached
+
+    @router.get(
+        "/live/status",
+        response_model=response_schemas.LiveStatus,
+        response_model_exclude_unset=True,
+    )
+    def live_status(response: Response, shared: bool = False):
         response.headers["Cache-Control"] = "no-store"
-        return detection_results.live_status(db.session, settings)
+        if shared:
+            return read_status()
+        with database.session() as session:
+            return detection_results.live_status(session, settings)
+
+    @router.get("/live/events", response_class=StreamingResponse)
+    async def live_events():
+        if not settings.live_events_enabled:
+            raise HTTPException(404, "Live streaming is disabled")
+
+        async def events():
+            last = None
+            sent = monotonic()
+            while True:
+                snapshot = await asyncio.to_thread(read_status)
+                if snapshot != last:
+                    yield f"data: {snapshot.model_dump_json(exclude_unset=True)}\n\n"
+                    last = snapshot
+                    sent = monotonic()
+                elif monotonic() - sent >= 15:
+                    yield ": heartbeat\n\n"
+                    sent = monotonic()
+                await asyncio.sleep(1)
+
+        return StreamingResponse(
+            events(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
+    @router.get("/live/metrics", response_model=response_schemas.LiveMetrics)
+    def live_metrics(db: service):
+        return detection_results.live_metrics(db.session, settings.version)
 
     @router.get("/detection/intraday", response_model=IntradaySnapshot)
     def intraday(query: Annotated[ActivityFilters, Query()], db: service, response: Response):
@@ -299,11 +366,19 @@ def monitoring_router(settings, database, authenticate):
         except insights.InsightUnavailable as exc:
             raise insight_unavailable(str(exc)) from None
 
-    @router.get("/insights/status", response_model=dict[str, Any])
+    @router.get(
+        "/insights/status",
+        response_model=response_schemas.InsightsStatus,
+        response_model_exclude_unset=True,
+    )
     def insights_status(db: service):
         return served(db, lambda: insights.meta() | {"forecast": insights.forecast_status()})
 
-    @router.get("/anomalies/{anomaly_id}/xai", response_model=dict[str, Any])
+    @router.get(
+        "/anomalies/{anomaly_id}/xai",
+        response_model=response_schemas.AnomalyXai,
+        response_model_exclude_unset=True,
+    )
     def anomaly_xai(
         db: service,
         anomaly_id: Annotated[str, Path(min_length=1, max_length=200)],
@@ -318,7 +393,11 @@ def monitoring_router(settings, database, authenticate):
             raise HTTPException(404, "Anomaly not found")
         return found
 
-    @router.get("/anomalies/{anomaly_id}/root-cause", response_model=dict[str, Any])
+    @router.get(
+        "/anomalies/{anomaly_id}/root-cause",
+        response_model=response_schemas.AnomalyRootCause,
+        response_model_exclude_unset=True,
+    )
     def anomaly_root_cause(
         db: service,
         anomaly_id: Annotated[str, Path(min_length=1, max_length=200)],
@@ -333,15 +412,25 @@ def monitoring_router(settings, database, authenticate):
             raise HTTPException(404, "Anomaly not found")
         return found
 
-    @router.get("/triage", response_model=dict[str, Any])
+    @router.get(
+        "/triage", response_model=response_schemas.TriageQueue, response_model_exclude_unset=True
+    )
     def triage(db: service, as_of: Annotated[date | None, Query()] = None):
         return served(db, insights.triage, as_of)
 
-    @router.get("/network/incidents", response_model=dict[str, Any])
+    @router.get(
+        "/network/incidents",
+        response_model=response_schemas.NetworkIncidents,
+        response_model_exclude_unset=True,
+    )
     def network_incidents(db: service):
         return served(db, insights.network)
 
-    @router.get("/merchants/{merchant_id}/brief", response_model=dict[str, Any])
+    @router.get(
+        "/merchants/{merchant_id}/brief",
+        response_model=response_schemas.MerchantBrief,
+        response_model_exclude_unset=True,
+    )
     def merchant_brief(
         db: service, merchant_id: Annotated[str, Path(min_length=1, max_length=200)]
     ):
@@ -350,7 +439,9 @@ def monitoring_router(settings, database, authenticate):
             raise HTTPException(404, "Merchant not found")
         return found
 
-    @router.get("/forecast", response_model=dict[str, Any])
+    @router.get(
+        "/forecast", response_model=response_schemas.ForecastData, response_model_exclude_unset=True
+    )
     def forecast(
         db: service,
         target: Annotated[Literal["n_tx", "amt_acc"], Query()] = "n_tx",
@@ -358,12 +449,20 @@ def monitoring_router(settings, database, authenticate):
     ):
         return served(db, insights.forecast, target, merchant_id)
 
-    @router.get("/model/lab", response_model=dict[str, Any])
+    @router.get(
+        "/model/lab",
+        response_model=response_schemas.ModelLabResponse,
+        response_model_exclude_unset=True,
+    )
     def model_lab(db: service):
         return served(db, insights.model_lab)
 
     # ---- operator screens computed from the engine's stored results (operations.py)
-    @router.get("/ops/overview", response_model=dict[str, Any])
+    @router.get(
+        "/ops/overview",
+        response_model=response_schemas.OverviewData,
+        response_model_exclude_unset=True,
+    )
     def ops_overview(
         db: service,
         start_date: Annotated[date | None, Query()] = None,
@@ -387,7 +486,65 @@ def monitoring_router(settings, database, authenticate):
             ),
         )
 
-    @router.get("/ops/root-cause", response_model=dict[str, Any])
+    @router.get(
+        "/ops/context",
+        response_model=response_schemas.OpsContext,
+        response_model_exclude_unset=True,
+    )
+    def ops_context(query: Annotated[ActivityFilters, Query()], db: service):
+        def resolve():
+            start, end = operations.period(
+                query.start_date, query.end_date, query.source_split, unsplit="all"
+            )
+            return operations.context(
+                start,
+                end,
+                query.merchant_category,
+                query.merchant_id,
+                query.source_split,
+                query.payment_channel,
+                query.transaction_status,
+            )
+
+        return served(db, resolve)
+
+    summary_lock = Lock()
+
+    @lru_cache(maxsize=32)
+    def dashboard_summary(filters_json, _second):
+        query = ActivityFilters.model_validate_json(filters_json)
+        with database.session() as session:
+            db = Analytics(session, settings)
+            result = served(
+                db,
+                lambda: operations.overview(
+                    query.start_date,
+                    query.end_date,
+                    query.merchant_category,
+                    query.merchant_id,
+                    query.source_split,
+                    channel=query.payment_channel,
+                    status=query.transaction_status,
+                    compact=True,
+                ),
+            )
+        return response_schemas.OverviewSummary.model_validate(result)
+
+    @router.get(
+        "/ops/overview/summary",
+        response_model=response_schemas.OverviewSummary,
+        response_model_exclude_unset=True,
+    )
+    def ops_summary(query: Annotated[ActivityFilters, Query()]):
+        # Same-scope refreshes share one consistent database snapshot for up to a second.
+        with summary_lock:
+            return dashboard_summary(query.model_dump_json(), int(monotonic()))
+
+    @router.get(
+        "/ops/root-cause",
+        response_model=response_schemas.RootCauseData,
+        response_model_exclude_unset=True,
+    )
     def ops_root_cause(
         db: service,
         start_date: Annotated[date | None, Query()] = None,
@@ -396,16 +553,90 @@ def monitoring_router(settings, database, authenticate):
     ):
         return served(db, operations.root_cause, start_date, end_date, day)
 
-    @router.get("/ops/merchants", response_model=dict[str, Any])
+    @router.get(
+        "/ops/merchants",
+        response_model=response_schemas.MerchantDirectory,
+        response_model_exclude_unset=True,
+    )
     def ops_merchants(
         db: service,
         start_date: Annotated[date | None, Query()] = None,
         end_date: Annotated[date | None, Query()] = None,
         merchant_category: Annotated[str | None, Query(max_length=200)] = None,
+        q: Annotated[str | None, Query(max_length=200)] = None,
+        status: Annotated[response_schemas.HealthStatus | None, Query()] = None,
+        limit: Annotated[int | None, Query(ge=1, le=200)] = None,
+        offset: Annotated[int, Query(ge=0, le=1_000_000)] = 0,
     ):
-        return served(db, operations.merchants, start_date, end_date, merchant_category)
+        return served(
+            db,
+            lambda: operations.merchants(
+                start_date,
+                end_date,
+                merchant_category,
+                q=q,
+                status=status,
+                limit=limit,
+                offset=offset,
+            ),
+        )
 
-    @router.get("/ops/merchants/{merchant_id}", response_model=dict[str, Any])
+    @router.get("/ops/merchants.csv", response_class=StreamingResponse)
+    def ops_merchants_csv(
+        db: service,
+        start_date: Annotated[date | None, Query()] = None,
+        end_date: Annotated[date | None, Query()] = None,
+        merchant_category: Annotated[str | None, Query(max_length=200)] = None,
+        q: Annotated[str | None, Query(max_length=200)] = None,
+        status: Annotated[response_schemas.HealthStatus | None, Query()] = None,
+    ):
+        result = served(
+            db,
+            lambda: operations.merchants(
+                start_date,
+                end_date,
+                merchant_category,
+                q=q,
+                status=status,
+            ),
+        )
+        columns = (
+            "merchant_id",
+            "category",
+            "health",
+            "status",
+            "transactions",
+            "accepted_value_dzd",
+            "anomaly_days",
+            "episodes",
+            "last_flagged",
+        )
+
+        def csv_lines():
+            buffer = StringIO()
+            writer = csv.writer(buffer)
+            yield csv_line(columns, writer, buffer)
+            for merchant in result["items"]:
+                values = [merchant.get(k) for k in columns]
+                values[5] = merchant["accepted_value"]
+                # Spreadsheet applications evaluate leading formula characters in text cells.
+                for index in (0, 1):
+                    value = values[index]
+                    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
+                        values[index] = "'" + value
+                yield csv_line(values, writer, buffer)
+
+        return StreamingResponse(
+            csv_lines(),
+            media_type="text/csv",
+            headers={"Content-Disposition": 'attachment; filename="merchants-health.csv"'},
+        )
+
+    @router.get(
+        "/ops/merchants/{merchant_id}",
+        response_model=response_schemas.MerchantOps,
+        response_model_exclude_unset=True,
+    )
     def ops_merchant(
         db: service,
         merchant_id: Annotated[str, Path(min_length=1, max_length=200)],
@@ -420,7 +651,11 @@ def monitoring_router(settings, database, authenticate):
             raise HTTPException(404, "Merchant not found")
         return found
 
-    @router.get("/ops/merchants/{merchant_id}/hours/{day}", response_model=dict[str, Any])
+    @router.get(
+        "/ops/merchants/{merchant_id}/hours/{day}",
+        response_model=response_schemas.DayHours,
+        response_model_exclude_unset=True,
+    )
     def ops_anomaly_hours(
         db: service,
         merchant_id: Annotated[str, Path(min_length=1, max_length=200)],
@@ -434,7 +669,11 @@ def monitoring_router(settings, database, authenticate):
             raise insight_unavailable("Hourly activity has not been exported yet")
         return found
 
-    @router.get("/ops/value-case", response_model=dict[str, Any])
+    @router.get(
+        "/ops/value-case",
+        response_model=response_schemas.ValueCaseInputs,
+        response_model_exclude_unset=True,
+    )
     def ops_value_case(db: service):
         return served(db, operations.value_case)
 

@@ -5,11 +5,11 @@ from datetime import UTC, datetime, time, timedelta
 
 from fastapi import HTTPException
 from psycopg.conninfo import conninfo_to_dict
-from sqlalchemy import URL, case, distinct, func, union
+from sqlalchemy import URL, Time, case, cast, distinct, func, text, union
 from sqlmodel import Session, create_engine, select
 
 from .models import CleanTransaction as T
-from .models import DailyLabel, SourceTransaction, TransactionResult, WorkerState
+from .models import DailyLabel, TransactionResult, WorkerState
 from .preprocessing import LOCAL_TIME
 from .schemas import (
     ActivityFilters,
@@ -148,10 +148,11 @@ class Analytics:
         if (end - start).days >= 366:
             raise HTTPException(422, "Select at most 366 days")
         effective = filters.model_copy(update={"start_date": start, "end_date": end})
-        latest, published, count = self.session.exec(
-            select(func.max(T.event_timestamp), func.max(T.published_at), func.count())
-            .select_from(T)
-            .where(T.version == self.version)
+        latest = self.session.exec(
+            select(func.max(T.event_timestamp)).where(T.version == self.version)
+        ).one()
+        published = self.session.exec(
+            select(func.max(T.published_at)).where(T.version == self.version)
         ).one()
         processed = self.session.exec(
             select(func.max(TransactionResult.processed_at)).where(
@@ -164,19 +165,24 @@ class Analytics:
                 WorkerState.consumer_group == self.settings.consumer_group,
             )
         ).first()
-        pending = self.session.exec(
-            select(func.count())
-            .select_from(T)
-            .where(T.version == self.version, T.published_at.is_(None))
-        ).one()
-        source_count = self.session.exec(select(func.count()).select_from(SourceTransaction)).one()
-        accounted = self.session.exec(
-            select(func.count())
-            .select_from(TransactionResult)
-            .where(TransactionResult.version == self.version)
-        ).one()
+        pending = (
+            self.session.exec(
+                select(T.transaction_id)
+                .where(T.version == self.version, T.published_at.is_(None))
+                .limit(1)
+            ).first()
+            is not None
+        )
+        if not pending:
+            pending = self.session.execute(
+                text("""select coalesce((select entries from pipeline.payment_ledger_counts
+                                         where ledger='source' and version=''),0)
+                        > coalesce((select entries from pipeline.payment_ledger_counts
+                                    where ledger='processed' and version=:version),0)"""),
+                {"version": self.version},
+            ).scalar_one()
         state = "empty"
-        if count:
+        if latest is not None:
             state = "stale"
             if (
                 worker
@@ -184,7 +190,7 @@ class Analytics:
                 and datetime.now(UTC) - worker.heartbeat_at <= timedelta(seconds=30)
             ):
                 state = "current" if worker.state == "running" else "catching_up"
-        if pending or accounted < source_count:
+        if pending:
             state = "catching_up"
         return Context(
             version=self.version,
@@ -196,14 +202,16 @@ class Analytics:
                 last_published_at=published,
                 worker_heartbeat_at=worker.heartbeat_at if worker else None,
                 state=state,
-                data_available=bool(count),
+                data_available=latest is not None,
             ),
         )
 
-    def metrics(self, filters):
+    def metrics(self, filters, *extra_conditions):
         row = (
             self.session.execute(
-                select(*aggregates()).select_from(T).where(*self.conditions(filters))
+                select(*aggregates())
+                .select_from(T)
+                .where(*self.conditions(filters), *extra_conditions)
             )
             .mappings()
             .one()
@@ -416,7 +424,30 @@ class Analytics:
 
     def transactions(self, context, sort_by, order, limit, offset):
         conditions = self.conditions(context.filters)
-        total = self.session.exec(select(func.count()).select_from(T).where(*conditions)).one()
+        if self.settings.use_incremental_aggregates:
+            filters = context.filters
+            total = self.session.execute(
+                text("""select coalesce(sum(payments),0)::bigint
+                        from pipeline.merchant_daily_metrics
+                        where version=:version and day between :start and :end
+                        and (cast(:merchant as text) is null or merchant_id=:merchant)
+                        and (cast(:split as text) is null or source_split=:split)
+                        and (cast(:category as text) is null or category=:category)
+                        and (cast(:channel as text) is null or channel=:channel)
+                        and (cast(:status as text) is null or status=:status)"""),
+                {
+                    "version": self.version,
+                    "start": filters.start_date,
+                    "end": filters.end_date,
+                    "merchant": filters.merchant_id,
+                    "split": filters.source_split,
+                    "category": filters.merchant_category,
+                    "channel": filters.payment_channel,
+                    "status": filters.transaction_status,
+                },
+            ).scalar_one()
+        else:
+            total = self.session.exec(select(func.count()).select_from(T).where(*conditions)).one()
         column = {
             "timestamp": T.event_timestamp,
             "amount": T.amount,
@@ -470,11 +501,67 @@ class Analytics:
         day = tx.transaction_day
         start = day - timedelta(days=self.BASELINE_DAYS)
         end = day - timedelta(days=1)
+        cutoff = None
+        if self.settings.simulation_id:
+            replay = (
+                self.session.execute(
+                    text(
+                        "select current_day, completed_through, event_time from simulation.run "
+                        "where id=:id"
+                    ),
+                    {"id": self.settings.simulation_id},
+                )
+                .mappings()
+                .first()
+            )
+            if (
+                replay
+                and replay["current_day"] == day
+                and replay["event_time"]
+                and replay["event_time"].date() == day
+                and (replay["completed_through"] is None or replay["completed_through"] < day)
+            ):
+                cutoff = replay["event_time"].replace(tzinfo=LOCAL_TIME)
+        else:
+            now = datetime.now(LOCAL_TIME)
+            if now.date() == day:
+                cutoff = now
+
+        reference_days = self.BASELINE_DAYS
+        historical_conditions = []
+        current_conditions = []
+        if cutoff is not None:
+            first = self.session.exec(
+                select(func.min(T.transaction_day)).where(
+                    T.version == self.version, T.merchant_id == tx.merchant_id
+                )
+            ).one()
+            covered = (
+                select(T.transaction_day)
+                .where(
+                    T.version == self.version,
+                    T.source_split != "test",
+                    T.transaction_day.between(max(start, first or day), end),
+                    T.published_at.is_not(None),
+                )
+                .distinct()
+            )
+            reference_days = self.session.exec(
+                select(func.count()).select_from(covered.subquery())
+            ).one()
+            historical_conditions = [
+                T.transaction_day.in_(covered),
+                T.source_split != "test",
+                cast(func.timezone("Africa/Algiers", T.event_timestamp), Time) <= cutoff.time(),
+            ]
+            current_conditions = [T.event_timestamp <= cutoff, T.source_split != "test"]
         usual = self.metrics(
-            ActivityFilters(merchant_id=tx.merchant_id, start_date=start, end_date=end)
+            ActivityFilters(merchant_id=tx.merchant_id, start_date=start, end_date=end),
+            *historical_conditions,
         )
         same_day = self.metrics(
-            ActivityFilters(merchant_id=tx.merchant_id, start_date=day, end_date=day)
+            ActivityFilters(merchant_id=tx.merchant_id, start_date=day, end_date=day),
+            *current_conditions,
         )
 
         def level(ratio):
@@ -482,7 +569,7 @@ class Analytics:
                 return None
             return "higher" if ratio >= 1.5 else "lower" if ratio <= 0.5 else "usual"
 
-        per_day = usual.transaction_count / self.BASELINE_DAYS if usual.transaction_count else None
+        per_day = usual.transaction_count / reference_days if reference_days else None
         amount_ratio = (
             float(tx.amount / usual.average_amount)
             if usual.average_amount and usual.average_amount > 0
@@ -504,6 +591,8 @@ class Analytics:
             baseline_start=start,
             baseline_end=end,
             baseline_days=self.BASELINE_DAYS,
+            reference_days=reference_days,
+            evaluated_through=cutoff,
             usual=usual,
             same_day=same_day,
             usual_transactions_per_day=round(per_day, 2) if per_day is not None else None,

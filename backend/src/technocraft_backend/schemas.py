@@ -193,6 +193,8 @@ class TransactionContext(Schema):
     baseline_start: date
     baseline_end: date
     baseline_days: int
+    reference_days: int
+    evaluated_through: datetime | None
     usual: Metrics
     same_day: Metrics
     usual_transactions_per_day: float | None
@@ -288,13 +290,13 @@ class DetectionStatus(Schema):
     heartbeat_at: datetime | None
     error_code: str | None
     pending: bool
-    target_cutoff: date
+    target_cutoff: date | None
     completed_through: date | None
     run_id: str | None
     completed_at: datetime | None
     training_cutoff: date | None
     reference_checksum: str | None
-    reference_update_required: int
+    reference_update_required: int | None
     unit: Literal["merchant_day"]
     timezone: Literal["Africa/Algiers"]
 
@@ -318,11 +320,14 @@ class IntradayAssessment(Schema):
     expected_rejection_rate: float | None = None
 
 
-class IntradaySnapshot(Schema):
+class IntradayStatus(Schema):
     id: str | None = None
     state: Literal["waiting", "current", "ingestion_delayed", "stale", "outside_period", "disabled"]
     day: date | None = None
     evaluated_through: datetime | None = None
+
+
+class IntradaySnapshot(IntradayStatus):
     items: list[IntradayAssessment] = Field(default_factory=list)
 
 

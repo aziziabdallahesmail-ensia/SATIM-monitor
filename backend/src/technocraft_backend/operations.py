@@ -105,7 +105,7 @@ def period(
 
 def previous(start: str, end: str) -> tuple[str, str]:
     s, e = pd.Timestamp(start), pd.Timestamp(end)
-    n = (e - s).days + 1
+    n = int((e - s).days) + 1
     return (s - pd.Timedelta(days=n)).strftime("%Y-%m-%d"), (s - pd.Timedelta(days=1)).strftime(
         "%Y-%m-%d"
     )
@@ -170,7 +170,8 @@ def _slice(
     split: str | None = None,
     merchants: set[str] | None = None,
 ):
-    s = _scores()
+    live = live_results.current.get()
+    s = live.scoped_scores(start, end, merchant, split) if live else _scores()
     s = s[(s.date_str >= start) & (s.date_str <= end)]
     if category:
         s = s[s.merchant_category == category]
@@ -260,7 +261,9 @@ def _comparison(cur: dict, prev_rows: pd.DataFrame, p_start: str, p_end: str) ->
     shown as a -100 % drop against an empty period.
     """
     prev_start, prev_end = previous(p_start, p_end)
-    first = bounds()["first"]
+    live = live_results.current.get()
+    first_day = live.bounds()["first"] if live else None
+    first = (first_day.isoformat() if first_day else None) if live else bounds()["first"]
     available = not pd.isna(first) and prev_start >= first
     prev = _kpis(prev_rows) if available else None
     return {
@@ -303,9 +306,9 @@ def _read_activity(path: str, _mtime: int):
     return data["channels"], ch, mh
 
 
-def activity():
+def activity(*args):
     if live := live_results.current.get():
-        return live.activity
+        return live.scoped_activity(*args)
     path = insights._artifacts() / "insights" / "activity.json"
     if not path.is_file():
         raise ActivityUnavailable(
@@ -317,7 +320,7 @@ def activity():
 
 def _channel_rates(start: str, end: str) -> list[dict]:
     try:
-        channels, ch, _ = activity()
+        channels, ch, _ = activity(start, end)
     except ActivityUnavailable:
         return []
     g = ch[(ch.day >= start) & (ch.day <= end)].groupby("channel")[["n", "declined"]].sum()
@@ -367,6 +370,76 @@ def _situation(rows: pd.DataFrame, end: str, systemic: list[dict], start: str) -
     return {"level": level, "headline": headline, "details": details}
 
 
+def intraday_activity(live, filters, start, end, merchant_scope):
+    if start != end or filters.source_split not in (None, "live"):
+        return None
+    from .intraday import LOCAL_TIME, reference_dates
+    from .intraday_results import snapshot
+
+    status = snapshot(live.db.session, live.db.settings, filters, metadata_only=True)
+    if not status.get("day") or status["day"].isoformat() != end:
+        return None
+    cutoff = status.get("evaluated_through")
+    if cutoff is None:
+        return None
+    hour = cutoff.astimezone(LOCAL_TIME).hour
+    reference = reference_dates(status["day"])
+    rows = live.rows(
+        f"""select day,hour,sum(payments)::int as payments
+            from {live.metrics_source} where version=:version
+            and day=any(:reference) and source_split<>'test'
+            and (cast(:merchant as text) is null or merchant_id=:merchant)
+            and (cast(:category as text) is null or category=:category)
+            and (not :scoped or merchant_id=any(:merchants))
+            group by day,hour""",
+        reference=reference,
+        merchant=filters.merchant_id,
+        category=filters.merchant_category,
+        scoped=merchant_scope is not None,
+        merchants=sorted(merchant_scope or ()),
+    ).all()
+    historical = {r["day"] for r in rows}
+    expected = {}
+    for row in rows:
+        h = row["hour"]
+        expected[h] = expected.get(h, 0) + row["payments"]
+
+    actuals = {
+        row["hour"]: row["payments"]
+        for row in live.rows(
+            """select extract(hour from timezone('Africa/Algiers',event_timestamp))::int as hour,
+                      count(*) as payments
+               from pipeline.cleaned_transactions
+               where version=:version and source_split='live' and transaction_day=:day
+               and event_timestamp<:cutoff and published_at is not null
+               and (cast(:merchant as text) is null or merchant_id=:merchant)
+               and (cast(:category as text) is null or categories->>'merchant_category'=:category)
+               and (not :scoped or merchant_id=any(:merchants))
+               group by 1""",
+            day=status["day"],
+            cutoff=cutoff,
+            merchant=filters.merchant_id,
+            category=filters.merchant_category,
+            scoped=merchant_scope is not None,
+            merchants=sorted(merchant_scope or ()),
+        )
+    }
+    return {
+        "evaluated_through": cutoff,
+        "reference_days": len(historical),
+        "hours": [
+            {
+                "hour": h,
+                "actual": actuals.get(h, 0),
+                "expected": _f(expected.get(h, 0) / len(historical), 1)
+                if len(historical) >= 5 and h < hour
+                else None,
+            }
+            for h in range(hour + 1)
+        ],
+    }
+
+
 def overview(
     start: date | None,
     end: date | None,
@@ -377,6 +450,7 @@ def overview(
     channel: str | None = None,
     status: str | None = None,
     merchant_scope: set[str] | None = None,
+    compact: bool = False,
 ) -> dict:
     """Network overview from the engine's merchant-day scores.
 
@@ -396,13 +470,37 @@ def overview(
     holidays = _holidays()
     days = sorted(rows.date_str.unique())
 
+    live = live_results.current.get()
     daily = []
-    for d, g in rows.groupby("date_str"):
+    covered = None
+    grouped = rows.groupby("date_str")
+    if live and compact:
+        covered = {
+            r["day"]
+            for r in live.rows(
+                f"select distinct day::text as day from {live.daily_source} "
+                "where version=:version and source_split<>'test' "
+                "and day between cast(:start as date) and cast(:end as date) "
+                "and (cast(:split as text) is null or source_split=:split)",
+                start=p_start,
+                end=p_end,
+                split=split,
+            )
+        }
+        groups = dict(iter(grouped))
+        empty = rows.iloc[:0]
+        daily_groups = (
+            (day, groups.get(day, empty))
+            for day in pd.date_range(p_start, p_end).strftime("%Y-%m-%d")
+        )
+    else:
+        daily_groups = iter(grouped)
+    for d, g in daily_groups:
         exp, low, high = _band(g, alpha)
         daily.append(
             {
                 "date": d,
-                "actual": int(g.n_tx.sum()),
+                "actual": int(g.n_tx.sum()) if covered is None or d in covered else None,
                 "expected": _f(exp, 1),
                 "low": _f(low, 1),
                 "high": _f(high, 1),
@@ -414,7 +512,7 @@ def overview(
     merchants = sorted(rows.merchant_id.unique())
     by_key = rows.set_index(["merchant_id", "date_str"])
     cells = []
-    for m in merchants:
+    for m in () if compact else merchants:
         line = []
         for d in days:
             if (m, d) in by_key.index:
@@ -493,7 +591,7 @@ def overview(
     ][:5]
     cur = _kpis(rows)
     thresholds = (insights._insight("model_lab.json") or {}).get("thresholds", {})
-    return {
+    result = {
         "context": context(p_start, p_end, category, merchant, split, channel, status),
         "transaction_scope": (
             {
@@ -507,13 +605,6 @@ def overview(
         "kpis": _comparison(cur, prev_rows, p_start, p_end),
         "situation": situation,
         "daily": daily,
-        "map": {
-            "days": days,
-            "holidays": {d: holidays[d] for d in days if d in holidays},
-            "rows": cells,
-            "threshold_open": thresholds.get("open", ml_config.THRESHOLD_OPEN),
-            "threshold_extend": thresholds.get("extend", ml_config.THRESHOLD_EXTEND),
-        },
         "by_type": [
             {
                 "signal": r.signal,
@@ -524,9 +615,42 @@ def overview(
             }
             for r in by_type.itertuples()
         ],
-        "channels": _channel_rates(p_start, p_end),
         "priorities": top,
     }
+    if compact:
+        result["hourly"] = (
+            intraday_activity(
+                live,
+                ActivityFilters.model_validate(result["context"]["filters"]),
+                p_start,
+                p_end,
+                merchant_scope,
+            )
+            if live
+            else None
+        )
+        result["merchant_health"] = (
+            rows.sort_values("date_str")
+            .groupby("merchant_id")
+            .health.last()
+            .map(_status)
+            .value_counts()
+            .to_dict()
+        )
+    else:
+        result.update(
+            {
+                "map": {
+                    "days": days,
+                    "holidays": {d: holidays[d] for d in days if d in holidays},
+                    "rows": cells,
+                    "threshold_open": thresholds.get("open", ml_config.THRESHOLD_OPEN),
+                    "threshold_extend": thresholds.get("extend", ml_config.THRESHOLD_EXTEND),
+                },
+                "channels": _channel_rates(p_start, p_end),
+            }
+        )
+    return result
 
 
 # ------------------------------------------------------------------ root cause maps
@@ -535,7 +659,10 @@ def root_cause(start: date | None, end: date | None, day: date | None = None) ->
     rows = _slice(p_start, p_end)
     days = sorted(rows.date_str.unique())
     holidays = _holidays()
-    channels, ch, _ = activity()
+    channels, ch, _ = activity(
+        min(p_start, day.isoformat()) if day else p_start,
+        max(p_end, day.isoformat()) if day else p_end,
+    )
     ch = ch[(ch.day >= p_start) & (ch.day <= p_end)]
 
     per_day = ch.groupby(["channel", "day"])[["n", "declined"]].sum()
@@ -617,32 +744,65 @@ def root_cause(start: date | None, end: date | None, day: date | None = None) ->
 # ------------------------------------------------------------------ merchants
 def _merchant_health(rows, merchant, end):
     if live := live_results.current.get():
-        rows = live.scores[(live.scores.merchant_id == merchant) & (live.scores.date_str <= end)]
+        match = live.rows(
+            "select payload->>'health' as health from pipeline.detection_days "
+            "where run_id=:run and merchant_id=:merchant and day <= cast(:end as date) "
+            "and payload->>'health' is not null order by day desc limit 1",
+            merchant=merchant,
+            end=end,
+        ).first()
+        return _f(match["health"], 1) if match else None
     health = rows.health.dropna()
     return _f(health.iloc[-1], 1) if len(health) else None
 
 
 def _status(health) -> str:
-    if health is None:
+    if health is None or pd.isna(health):
         return "Unknown"
     return "Healthy" if health >= 80 else "Under watch" if health >= 50 else "Needs action"
 
 
-def merchants(start: date | None, end: date | None, category: str | None = None) -> dict:
+def merchants(
+    start: date | None,
+    end: date | None,
+    category: str | None = None,
+    *,
+    q=None,
+    status=None,
+    limit=None,
+    offset=0,
+) -> dict:
     p_start, p_end = period(start, end)
     rows = _slice(p_start, p_end, category)
     days = sorted(rows.date_str.unique())
     out = []
+    live = live_results.current.get()
+    health_by_merchant = {}
+    if live:
+        health_by_merchant = {
+            row["merchant_id"]: _f(row["health"], 1)
+            for row in live.rows(
+                "select distinct on (merchant_id) merchant_id,payload->>'health' as health "
+                "from pipeline.detection_days where run_id=:run and day<=cast(:end as date) "
+                "and merchant_id=any(:merchants) and payload->>'health' is not null "
+                "order by merchant_id,day desc",
+                end=p_end,
+                merchants=rows.merchant_id.unique().tolist(),
+            )
+        }
     for m, g in rows.groupby("merchant_id"):
         g = g.sort_values("date_str")
-        health = _merchant_health(g, m, p_end)
+        category_name = g.merchant_category.iloc[0]
+        if q and q.casefold() not in f"{m} {category_name}".casefold():
+            continue
+        health = health_by_merchant.get(m) if live else _merchant_health(g, m, p_end)
         flagged = g[g.is_anomaly == 1]
         worst = flagged.loc[flagged.anomaly_score.idxmax()] if len(flagged) else None
         spark = dict(zip(g.date_str, g.n_tx.astype(int), strict=True))
         out.append(
             {
                 "merchant_id": m,
-                "category": g.merchant_category.iloc[0],
+                "category": category_name,
                 "health": health,
                 "min_health": _f(g.health.min(), 1),
                 "status": _status(health),
@@ -660,18 +820,34 @@ def merchants(start: date | None, end: date | None, category: str | None = None)
     out.sort(key=lambda r: (r["health"] if r["health"] is not None else 101, r["merchant_id"]))
     counts = {
         k: sum(1 for r in out if r["status"] == k)
-        for k in ("Healthy", "Under watch", "Needs action")
+        for k in ("Healthy", "Under watch", "Needs action", "Unknown")
     }
-    return {
-        "context": context(p_start, p_end, category),
-        "days": days,
-        "counts": counts,
-        "items": out,
-    }
+    if status:
+        out = [r for r in out if r["status"] == status]
+    result = {"context": context(p_start, p_end, category), "days": days, "counts": counts}
+    if limit is not None:
+        result["total"] = len(out)
+        out = out[offset : offset + limit]
+    result["items"] = out
+    return result
 
 
 def merchant(merchant_id: str, start: date | None, end: date | None) -> dict | None:
-    if merchant_id not in set(_scores().merchant_id):
+    live = live_results.current.get()
+    if (
+        live
+        and not live.rows(
+            f"select exists(select from {live.daily_source} where not :pinned "
+            "and version=:version and merchant_id=:merchant and source_split<>'test') or "
+            "exists(select from pipeline.detection_days "
+            "where run_id=:run and merchant_id=:merchant) "
+            "as present",
+            pinned=live.pinned,
+            merchant=merchant_id,
+        ).one()["present"]
+    ):
+        return None
+    if not live and merchant_id not in set(_scores().merchant_id):
         return None
     p_start, p_end = period(start, end)
     rows = _slice(p_start, p_end, merchant=merchant_id).sort_values("date_str")
@@ -731,7 +907,7 @@ def merchant(merchant_id: str, start: date | None, end: date | None) -> dict | N
     episodes.sort(key=lambda e: e["start"], reverse=True)
     hour_day = None
     try:
-        _, _, mh = activity()
+        _, _, mh = activity(p_start, p_end, merchant_id)
         mine = mh[(mh.merchant_id == merchant_id) & (mh.day >= p_start) & (mh.day <= p_end)]
         tot = mine.assign(n=mine.accepted + mine.declined + mine.other).set_index(["day", "hour"]).n
         days = sorted(rows.date_str.unique())
@@ -758,17 +934,22 @@ def merchant(merchant_id: str, start: date | None, end: date | None) -> dict | N
 
 def anomaly_day_hours(merchant_id: str, day: str) -> dict | None:
     """Payments per hour of one merchant-day by outcome, with the merchant's typical day."""
-    try:
-        _, _, mh = activity()
-    except ActivityUnavailable:
-        return None
-    mine = mh[mh.merchant_id == merchant_id]
-    today = mine[mine.day == day].set_index("hour")
-    s = insights.scores()
+    live = live_results.current.get()
+    s = (
+        live.scoped_scores(end=day, merchant=merchant_id)
+        if live and live.pinned
+        else insights.scores()
+    )
     normal_days = s[
         (s.merchant_id == merchant_id) & (s.is_anomaly == 0) & (s.date_str < day)
     ].date_str
     normal_days = sorted(normal_days)[-28:]
+    try:
+        _, _, mh = activity(min([day, *normal_days]), day, merchant_id)
+    except ActivityUnavailable:
+        return None
+    mine = mh[mh.merchant_id == merchant_id]
+    today = mine[mine.day == day].set_index("hour")
     ref = mine[mine.day.isin(normal_days)]
     typical = ref.assign(n=ref.accepted + ref.declined + ref.other).groupby("hour").n.sum() / max(
         len(normal_days), 1

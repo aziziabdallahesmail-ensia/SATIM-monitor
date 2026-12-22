@@ -6,7 +6,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Path
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import alerts
+from . import alerts, response_schemas
 
 
 class AdminCreate(BaseModel):
@@ -41,7 +41,9 @@ def alerts_router(settings, store, authenticate):
             raise HTTPException(404, "Administrator not found")
         return row
 
-    @router.get("/status")
+    @router.get(
+        "/status", response_model=response_schemas.AlertStatus, response_model_exclude_unset=True
+    )
     def status():
         with store.connection() as conn:
             return {
@@ -54,7 +56,12 @@ def alerts_router(settings, store, authenticate):
                 "recent": alerts.recent(conn),
             }
 
-    @router.post("/admins", status_code=201)
+    @router.post(
+        "/admins",
+        response_model=response_schemas.AdminAccount,
+        response_model_exclude_unset=True,
+        status_code=201,
+    )
     def create(body: AdminCreate):
         with store.connection() as conn:
             try:
@@ -64,7 +71,11 @@ def alerts_router(settings, store, authenticate):
             except LookupError as exc:
                 raise HTTPException(409, str(exc)) from None
 
-    @router.patch("/admins/{admin_id}")
+    @router.patch(
+        "/admins/{admin_id}",
+        response_model=response_schemas.AdminAccount,
+        response_model_exclude_unset=True,
+    )
     def update(admin_id: AdminId, body: AdminUpdate):
         with store.connection() as conn:
             try:
@@ -83,7 +94,11 @@ def alerts_router(settings, store, authenticate):
             if not alerts.delete_admin(conn, admin_id):
                 raise HTTPException(404, "Administrator not found")
 
-    @router.post("/admins/{admin_id}/test")
+    @router.post(
+        "/admins/{admin_id}/test",
+        response_model=response_schemas.TestEmailResponse,
+        response_model_exclude_unset=True,
+    )
     def test(admin_id: AdminId):
         with store.connection() as conn:
             admin = admin_or_404(conn, admin_id)

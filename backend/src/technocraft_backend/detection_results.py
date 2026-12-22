@@ -73,6 +73,29 @@ def live_status(session, settings):
     }
 
 
+def live_metrics(session, version):
+    return dict(
+        first(
+            session,
+            """
+        select (select count(*)/60.0 from pipeline.cleaned_transactions
+                where version=:version and source_split='live'
+                and created_at>=now()-interval '60 seconds') as payments_per_second,
+               (select count(*) from pipeline.cleaned_transactions where version=:version
+                and source_split='live' and published_at is null) as pending_publications,
+               (select percentile_cont(0.95) within group
+                       (order by extract(epoch from(published_at-ingested_at))*1000)
+                from (select c.published_at,t.ingested_at from pipeline.cleaned_transactions c
+                      join public.training_transactions t on t.id=c.transaction_id
+                      where c.version=:version and c.source_split='live'
+                      and c.published_at>=now()-interval '5 minutes'
+                      order by c.published_at desc limit 1000) recent) as publication_p95_ms
+        """,
+            version=version,
+        )
+    )
+
+
 def status(session, settings, *, include_reference_updates=True):
     run = latest(session, settings.version)
     worker = first(
