@@ -168,6 +168,9 @@ def source_snapshot(store, version):
             raise UserError(
                 "The fixed training reference changed; explicit reference review required"
             )
+        ref["source_mutation"] = conn.execute(
+            "select revision from pipeline.source_mutations where id"
+        ).fetchone()["revision"]
     return rows, ref, revision
 
 

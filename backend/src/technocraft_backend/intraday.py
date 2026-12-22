@@ -115,7 +115,7 @@ def ingestion_ready(conn, settings, through):
     return row["ready"]
 
 
-def snapshot_inputs(conn, version, through):
+def snapshot_inputs(conn, version, through, *, use_aggregates=True):
     day = through.date()
     prior = reference_dates(day) if day.isoformat() not in HOLIDAYS else []
     # A reference day needs published network activity and a complete processing ledger.
@@ -130,21 +130,33 @@ def snapshot_inputs(conn, version, through):
         (version, prior),
     ).fetchall()
     days = [row["day"] for row in covered]
-    rows = conn.execute(
-        "select t.merchant_id,t.transaction_day as day,"
-        "max(t.categories->>'merchant_category') as category,"
-        "count(*) filter (where local_clock<%s) as n,"
-        "count(*) filter (where local_clock<%s "
-        "and lower(t.categories->>'transaction_status')='declined') as declined "
-        "from pipeline.cleaned_transactions t "
-        "cross join lateral (select timezone('Africa/Algiers',t.event_timestamp)::time "
-        "as local_clock) clock "
-        "where t.version=%s and t.published_at is not null and ("
-        "(t.transaction_day=any(%s) and t.source_split<>'test') or "
-        "(t.transaction_day=%s and t.source_split='live' and t.event_timestamp<%s)) "
-        "group by t.merchant_id,t.transaction_day",
-        (through.time(), through.time(), version, days, day, through),
-    ).fetchall()
+    if use_aggregates:
+        minute = through.hour * 60 + through.minute
+        rows = conn.execute(
+            """select merchant_id,day,max(category) as category,
+                      coalesce(sum(payments) filter (where minute<%s),0)::int as n,
+                      coalesce(sum(declined) filter (where minute<%s),0)::int as declined
+               from pipeline.published_payment_minutes where version=%s and payments>0
+               and (day=any(%s) or (day=%s and source_split='live' and minute<%s))
+               group by merchant_id,day""",
+            (minute, minute, version, days, day, minute),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "select t.merchant_id,t.transaction_day as day,"
+            "max(t.categories->>'merchant_category') as category,"
+            "count(*) filter (where local_clock<%s) as n,"
+            "count(*) filter (where local_clock<%s "
+            "and lower(t.categories->>'transaction_status')='declined') as declined "
+            "from pipeline.cleaned_transactions t "
+            "cross join lateral (select timezone('Africa/Algiers',t.event_timestamp)::time "
+            "as local_clock) clock "
+            "where t.version=%s and t.published_at is not null and ("
+            "(t.transaction_day=any(%s) and t.source_split<>'test') or "
+            "(t.transaction_day=%s and t.source_split='live' and t.event_timestamp<%s)) "
+            "group by t.merchant_id,t.transaction_day",
+            (through.time(), through.time(), version, days, day, through),
+        ).fetchall()
     excluded = conn.execute(
         "select merchant_id,date as day from pipeline.labels where is_anomaly=1 and date=any(%s) "
         "union select d.merchant_id,d.day from pipeline.detection_days d "
@@ -170,7 +182,9 @@ def publish_snapshot(store, settings, now=None):
         ready = bool(settings.simulation_id) or ingestion_ready(conn, settings, through)
         items = []
         if ready:
-            rows, days, excluded = snapshot_inputs(conn, settings.version, through)
+            rows, days, excluded = snapshot_inputs(
+                conn, settings.version, through, use_aggregates=settings.use_incremental_aggregates
+            )
             items = score_merchants(rows, through.date(), days, excluded)
         conn.execute(
             "insert into pipeline.intraday_snapshots "

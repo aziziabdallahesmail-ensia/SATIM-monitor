@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from contextlib import nullcontext
 from pathlib import Path
@@ -34,7 +35,11 @@ def worker_group(version):
     return f"detection-{version}"
 
 
-def execute(inputs, run_id, lease=None, stop=None):
+class ModelTimeout(TimeoutError):
+    pass
+
+
+def execute(inputs, run_id, lease=None, stop=None, *, timeout=900, termination_grace=10):
     """A child cannot mutate the supervisor's ML configuration or artifact files."""
     if stop and stop.is_set():
         raise InterruptedError("Detection stopping")
@@ -62,8 +67,11 @@ def execute(inputs, run_id, lease=None, stop=None):
                 stdout=output,
                 stderr=output,
             )
+            deadline = time.monotonic() + timeout
             try:
                 while process.poll() is None:
+                    if time.monotonic() >= deadline:
+                        raise ModelTimeout("Detection model exceeded its time limit")
                     if stop and stop.wait(1):
                         raise InterruptedError("Detection stopping")
                     if not stop:
@@ -82,7 +90,7 @@ def execute(inputs, run_id, lease=None, stop=None):
                 if process.poll() is None:
                     process.terminate()
                     try:
-                        process.wait(timeout=10)
+                        process.wait(timeout=termination_grace)
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
@@ -146,17 +154,47 @@ def save_result(store, run_id, revision, coverage, result, *, lease=None):
             )
 
 
+def completed_run_without_changes(conn, version, cutoff, signature):
+    return conn.execute(
+        """
+        select r.id from pipeline.detection_runs r
+        join pipeline.detection_references ref on ref.version=r.version
+        where r.version=%s and r.state='completed' and r.cutoff=%s
+        and r.lineage->>'code_signature'=%s
+        and r.lineage->>'source_mutation'=(select revision::text
+                                           from pipeline.source_mutations where id)
+        and not exists (
+            select from public.training_transactions t
+            join pipeline.detection_receipts receipt on receipt.source_id=t.id
+                and receipt.version=r.version
+            where t.source_split='live' and t.transaction_date>=ref.cutoff+1
+            and t.transaction_date<r.cutoff+1
+            and not exists(select from pipeline.detection_coverage c
+                           where c.run_id=r.id and c.source_id=t.id)
+        )
+        order by r.completed_at desc,r.id desc limit 1
+        """,
+        (version, cutoff, signature),
+    ).fetchone()
+
+
 def cycle(settings, store, features, *, lease=None, stop=None, now=None, evaluator=execute):
     def check_stop():
         if stop and stop.is_set():
             raise InterruptedError("Detection stopping")
 
     check_stop()
+    cutoff = completed_day(now, settings.detection_grace_seconds)
+    signature = code_signature()
+    if settings.detection_fast_path_enabled:
+        with store.connection() as conn:
+            previous = completed_run_without_changes(conn, settings.version, cutoff, signature)
+        if previous:
+            return {"state": "unchanged", "run_id": str(previous["id"])}
     source = source_snapshot(store, settings.version)
     if source is None:
         return {"state": "catching_up"}
     rows, reference, revision = source
-    cutoff = completed_day(now, settings.detection_grace_seconds)
     if cutoff < reference["cutoff"]:
         return {"state": "awaiting_day_close"}
     lineage = {
@@ -166,7 +204,8 @@ def cycle(settings, store, features, *, lease=None, stop=None, now=None, evaluat
         "training_cutoff": reference["cutoff"].isoformat(),
         "revision": revision,
         "cutoff": cutoff.isoformat(),
-        "code_signature": code_signature(),
+        "code_signature": signature,
+        "source_mutation": reference["source_mutation"],
     }
     eligible = [
         row["id"]
@@ -213,7 +252,17 @@ def cycle(settings, store, features, *, lease=None, stop=None, now=None, evaluat
             cleaning=reports,
             lineage=lineage,
         )
-        result = evaluator(inputs, run_id, lease, stop)
+        if evaluator is execute:
+            result = execute(
+                inputs,
+                run_id,
+                lease,
+                stop,
+                timeout=settings.detection_model_timeout_seconds,
+                termination_grace=settings.detection_termination_grace_seconds,
+            )
+        else:
+            result = evaluator(inputs, run_id, lease, stop)
         check_stop()
         if lease is not None:
             lease.execute("select 1")

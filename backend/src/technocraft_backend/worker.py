@@ -57,7 +57,10 @@ def run(settings: Settings):
             while not stop.is_set():
                 lease.execute("select 1")  # Losing the lock connection terminates this writer.
                 store.heartbeat(settings.consumer_group, settings.version, "running")
-                messages = consumer.consume(num_messages=100, timeout=1.0)
+                messages = consumer.consume(
+                    num_messages=settings.cdc_batch_size,
+                    timeout=settings.cdc_batch_timeout_ms / 1000,
+                )
                 if not messages:
                     continue
                 if any(message.error() for message in messages):

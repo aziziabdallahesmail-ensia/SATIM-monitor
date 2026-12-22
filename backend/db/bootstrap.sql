@@ -219,8 +219,6 @@ create index if not exists transaction_results_processed_idx
     on pipeline.transaction_results (version, processed_at desc);
 create index if not exists cleaned_transactions_published_idx
     on pipeline.cleaned_transactions (version, published_at desc) where published_at is not null;
-create index if not exists cleaned_transactions_day_idx
-    on pipeline.cleaned_transactions (version, transaction_day);
 create table if not exists pipeline.detection_coverage (
     run_id uuid not null references pipeline.detection_runs(id) on delete cascade,
     source_id bigint not null,
@@ -355,3 +353,28 @@ do $$ declare target record; begin
         end if;
     end loop;
 end $$;
+
+-- Preserve the frozen-reference integrity check across fast scheduler cycles.
+create table if not exists pipeline.source_mutations (
+    id boolean primary key check (id),
+    revision bigint not null
+);
+insert into pipeline.source_mutations values (true,0) on conflict do nothing;
+grant select, update on pipeline.source_mutations to technocraft_runtime;
+alter table pipeline.source_mutations enable row level security;
+do $$ begin
+    if not exists (select from pg_policies where schemaname='pipeline'
+                   and tablename='source_mutations' and policyname='backend_access') then
+        create policy backend_access on pipeline.source_mutations to technocraft_runtime
+            using (true) with check (true);
+    end if;
+end $$;
+create or replace function pipeline.record_source_mutation() returns trigger
+language plpgsql set search_path = pg_catalog as $$
+begin
+    update pipeline.source_mutations set revision=revision+1 where id;
+    return null;
+end $$;
+create or replace trigger record_source_mutation
+    after update or delete or truncate on public.training_transactions
+    for each statement execute function pipeline.record_source_mutation();

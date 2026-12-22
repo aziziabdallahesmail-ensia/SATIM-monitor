@@ -32,6 +32,12 @@ begin
     -- Include every referencing table in one statement; do not use CASCADE.
     execute 'truncate table '
         || coalesce(feature_tables || ', ', '')
+        || case when to_regclass('pipeline.merchant_hourly_metrics') is not null
+                then 'pipeline.merchant_hourly_metrics, ' else '' end
+        || case when to_regclass('pipeline.merchant_daily_metrics') is not null
+                then 'pipeline.merchant_daily_metrics, ' else '' end
+        || case when to_regclass('pipeline.published_payment_minutes') is not null
+                then 'pipeline.published_payment_minutes, ' else '' end
         || 'pipeline.artifacts, pipeline.cleaned_transactions, '
         || 'pipeline.transaction_results, pipeline.labels, pipeline.events, '
         || 'pipeline.worker_state, pipeline.profiling_runs, '

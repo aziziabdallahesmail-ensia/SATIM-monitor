@@ -28,6 +28,13 @@ class Settings:
     profiling_interval_seconds: int = 300
     detection_interval_seconds: int = 60
     detection_grace_seconds: int = 300
+    detection_model_timeout_seconds: int = 900
+    detection_termination_grace_seconds: int = 10
+    cdc_batch_size: int = 100
+    cdc_batch_timeout_ms: int = 1000
+    detection_fast_path_enabled: bool = True
+    live_events_enabled: bool = True
+    use_incremental_aggregates: bool = True
     detection_results_source: str = "database"
     assistant_enabled: bool = False
     assistant_database_url: str = ""
@@ -68,10 +75,20 @@ class Settings:
         try:
             detection_interval = int(os.environ.get("DETECTION_INTERVAL_SECONDS", "60"))
             detection_grace = int(os.environ.get("DETECTION_GRACE_SECONDS", "300"))
+            model_timeout = int(os.environ.get("DETECTION_MODEL_TIMEOUT_SECONDS", "900"))
+            termination_grace = int(os.getenv("DETECTION_TERMINATION_GRACE_SECONDS", "10"))
+            batch_size = int(os.getenv("CDC_BATCH_SIZE", "100"))
+            batch_timeout = int(os.getenv("CDC_BATCH_TIMEOUT_MS", "1000"))
         except ValueError as exc:
             raise UserError("Detection intervals must be integers") from exc
         if not 10 <= detection_interval <= 3600 or not 0 <= detection_grace <= 3600:
             raise UserError("Invalid detection interval or midnight grace")
+        if not 1 <= model_timeout <= 86400:
+            raise UserError("DETECTION_MODEL_TIMEOUT_SECONDS must be between 1 and 86400")
+        if not 1 <= termination_grace <= 30:
+            raise UserError("DETECTION_TERMINATION_GRACE_SECONDS must be between 1 and 30")
+        if not 1 <= batch_size <= 500 or not 1 <= batch_timeout <= 1000:
+            raise UserError("CDC batch size must be 1–500 and timeout must be 1–1000 ms")
         results_source = os.environ.get("DETECTION_RESULTS_SOURCE", "database")
         if results_source not in ("database", "artifacts"):
             raise UserError("DETECTION_RESULTS_SOURCE must be database or artifacts")
@@ -103,6 +120,15 @@ class Settings:
             profiling_interval_seconds=profiling_interval,
             detection_interval_seconds=detection_interval,
             detection_grace_seconds=detection_grace,
+            detection_model_timeout_seconds=model_timeout,
+            detection_termination_grace_seconds=termination_grace,
+            cdc_batch_size=batch_size,
+            cdc_batch_timeout_ms=batch_timeout,
+            detection_fast_path_enabled=os.getenv("DETECTION_FAST_PATH_ENABLED", "true").lower()
+            == "true",
+            live_events_enabled=os.getenv("LIVE_EVENTS_ENABLED", "true").lower() == "true",
+            use_incremental_aggregates=os.getenv("USE_INCREMENTAL_AGGREGATES", "true").lower()
+            == "true",
             detection_results_source=results_source,
             assistant_enabled=os.environ.get("ASSISTANT_ENABLED", "false").lower() == "true",
             assistant_database_url=os.environ.get("ASSISTANT_DATABASE_URL", ""),

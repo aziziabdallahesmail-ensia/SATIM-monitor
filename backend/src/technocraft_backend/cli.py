@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 from .config import Settings, UserError
-from .db import DATA_DIR, Store, preflight
+from .db import DATA_DIR, Store, preflight, remove_duplicate_index
 from .preprocessing import RAW_FIELDS, fit
 
 
@@ -108,6 +108,7 @@ def main():
         "detection-worker",
         "insights-worker",
         "intraday-worker",
+        "remove-duplicate-index",
     ):
         sub.add_parser(name)
     loader = sub.add_parser("load-data")
@@ -129,6 +130,9 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     try:
         settings = Settings.from_env()
+        if args.command == "remove-duplicate-index":
+            remove_duplicate_index(settings.setup_database_url)
+            return 0
         if args.command == "intraday-worker":
             from .intraday import run
 

@@ -48,6 +48,7 @@ class Store:
         with self.connection() as conn:
             conn.execute((ROOT / "db/bootstrap.sql").read_text(), prepare=False)
             conn.execute((ROOT / "db/assistant.sql").read_text(), prepare=False)
+            conn.execute((ROOT / "db/activity_metrics.sql").read_text(), prepare=False)
 
     def training_rows(self):
         with self.connection() as conn:
@@ -214,6 +215,20 @@ class Store:
                 "order by processed_at desc limit 1000) recent",
                 (version,),
             ).fetchone()
+            storage = conn.execute(
+                "select name,pg_total_relation_size(cast(name as regclass)) as bytes "
+                "from unnest(array["
+                "'feast_offline.detection_features_v1','pipeline.detection_days',"
+                "'pipeline.merchant_daily_metrics','pipeline.merchant_hourly_metrics',"
+                "'pipeline.published_payment_minutes',"
+                "'pipeline.profiling_memberships','pipeline.events']) as name"
+            ).fetchall()
+            timing = conn.execute(
+                "select extract(epoch from(completed_at-created_at)) as seconds "
+                "from pipeline.detection_runs where version=%s and state='completed' "
+                "order by completed_at desc limit 1",
+                (version,),
+            ).fetchone()
         return {
             "version": version,
             **totals,
@@ -221,6 +236,8 @@ class Store:
             "events": {r["state"]: r["count"] for r in events},
             "workers": workers,
             "processing_p95_ms": latency["p95_ms"],
+            "last_detection_seconds": timing["seconds"] if timing else None,
+            "stored_bytes": {row["name"]: row["bytes"] for row in storage},
         }
 
 
@@ -236,3 +253,33 @@ def preflight(dsn: str) -> dict:
         ).fetchone()
         config["ready"] = config["wal_level"] == "logical" and config["replication_allowed"]
         return config
+
+
+def remove_duplicate_index(dsn):
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        if not conn.execute(
+            "select to_regclass('pipeline.cleaned_transactions_day_idx') is not null"
+        ).fetchone()[0]:
+            return
+        equivalent = conn.execute(
+            """select exists (
+                select from pg_index keep join pg_index old using (indrelid)
+                join pg_class a on a.oid=keep.indexrelid
+                join pg_class b on b.oid=old.indexrelid
+                where keep.indexrelid=to_regclass('pipeline.pipeline_monitoring_day_idx')
+                and old.indexrelid=to_regclass('pipeline.cleaned_transactions_day_idx')
+                and keep.indrelid=to_regclass('pipeline.cleaned_transactions')
+                and keep.indisvalid and keep.indisready
+                and not old.indisunique and not old.indisprimary and not old.indisexclusion
+                and a.relam=b.relam and keep.indkey=old.indkey
+                and keep.indnkeyatts=old.indnkeyatts and keep.indclass=old.indclass
+                and keep.indoption=old.indoption and keep.indcollation=old.indcollation
+                and keep.indpred is null and old.indpred is null
+                and keep.indexprs is null and old.indexprs is null
+                and not exists(select from pg_constraint where conindid=old.indexrelid)
+            )"""
+        ).fetchone()[0]
+        if not equivalent:
+            raise UserError("The candidate index differs from the retained index")
+        conn.execute("set lock_timeout = '5s'")
+        conn.execute("drop index concurrently if exists pipeline.cleaned_transactions_day_idx")
