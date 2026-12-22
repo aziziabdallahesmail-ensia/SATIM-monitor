@@ -54,9 +54,16 @@ export function fmtDate(value: string | null | undefined) {
   return format(parseISO(value), "d MMM yyyy")
 }
 
+const algiersTime = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Africa/Algiers",
+  day: "numeric", month: "short", year: "numeric",
+  hour: "2-digit", minute: "2-digit", second: "2-digit",
+})
+
 export function fmtDateTime(value: string | null | undefined) {
   if (!value) return "—"
-  return format(parseISO(value), "d MMM yyyy, HH:mm:ss")
+  const date = parseISO(value)
+  return Number.isNaN(date.getTime()) ? "—" : algiersTime.format(date)
 }
 
 export function fmtRelative(value: string | number | null | undefined) {

@@ -1,3 +1,4 @@
+import type { components } from "@/lib/generated/main"
 // TypeScript mirrors of backend/src/technocraft_backend/schemas.py.
 // Amounts are exact decimal strings in JSON (Pydantic Decimal).
 
@@ -162,6 +163,8 @@ export interface TransactionContext {
   baseline_start: string
   baseline_end: string
   baseline_days: number
+  reference_days: number
+  evaluated_through: string | null
   usual: Metrics
   same_day: Metrics
   usual_transactions_per_day: number | null
@@ -254,24 +257,8 @@ export interface IntradaySnapshot extends IntradayStatus {
   items: IntradayAssessment[]
 }
 
-export interface LiveStatus {
-  ingestion: {
-    received: number | null
-    processed: string | null
-    published: string | null
-    ingestion_worker: string | null
-    profiling: number | null
-    insights: string | null
-  }
-  detection: Omit<DetectionStatus, "reference_update_required">
-  intraday?: IntradayStatus
-  replay: {
-    phase: string
-    cursor: number
-    total: string
-    current_day: string | null
-  } | null
-}
+export type LiveStatus = components["schemas"]["LiveStatus"]
+export type LiveMetrics = components["schemas"]["LiveMetrics"]
 
 export interface TransactionDetection {
   state:
@@ -324,47 +311,7 @@ export interface FeatureSchema {
   category_mapping: Record<string, Record<string, string>>
 }
 
-export interface PipelineStatus {
-  version: string
-  source_transactions: number
-  ingested_labels: number
-  source_labels: number
-  cleaned_transactions: number
-  pending_publications: number
-  records: Record<string, number>
-  events: Record<string, number>
-  workers: {
-    consumer_group: string
-    version: string
-    heartbeat_at: string
-    state: string
-    retry_count: number
-    error_code: string | null
-  }[]
-  processing_p95_ms: number | null
-  consumer_lag: {
-    state: string
-    total?: number
-    partitions?: {
-      topic: string
-      partition: number
-      committed_offset: number
-      earliest_offset: number
-      latest_offset: number
-      lag: number
-      retention_gap: boolean
-    }[]
-  }
-  replication_slot: {
-    state?: string
-    active?: boolean
-    wal_status?: string
-    retained_wal_bytes?: number
-  }
-  connector: { state: string | null; tasks?: { id: number; state: string }[] }
-  unprocessed_source_transactions: number
-  backfill_state: "caught_up" | "catching_up"
-}
+export type PipelineStatus = components["schemas"]["PipelineStatus"]
 
 // ---------------------------------------------------------------------------
 // AI-engine insights (read-only; served from the engine's stored results)
@@ -424,7 +371,7 @@ export interface AnomalyXaiDay {
   official_type: AnomalyType
   criticality: Criticality
   flag_reason: string | null
-  xai: DayXai | null
+  xai: DayXai | { score: number } | null
 }
 
 export interface AnomalyXai {
@@ -619,6 +566,7 @@ export interface ForecastData {
   merchant_id: string | null
   origin: string | null
   generated_at?: string | null
+  stale?: boolean
   members: string[] | null
   metrics: Record<string, unknown> | null
   importance: { feature: string; label: string; mean_abs: number }[] | null

@@ -9,7 +9,10 @@
     "lint": "eslint .",
     "format": "prettier --write \"**/*.{ts,tsx}\"",
     "typecheck": "tsc --noEmit",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs",
+    "api:generate": "node tools/openapi/generate.mjs",
+    "api:check": "node tools/openapi/generate.mjs --check"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",

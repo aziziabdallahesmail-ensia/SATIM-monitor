@@ -20,7 +20,6 @@ import * as React from "react"
 import { Link, NavLink, Outlet, useLocation } from "react-router"
 
 import { FreshnessIndicator, RefreshControls } from "@/components/freshness"
-import { AssistantPanel } from "@/components/assistant-panel"
 import { useTheme } from "@/components/theme-provider"
 import { Button } from "@/components/ui/button"
 import { Separator } from "@/components/ui/separator"
@@ -43,6 +42,8 @@ import {
 import { useAuth } from "@/lib/auth"
 import { leaveReplay, replay } from "@/lib/replay"
 import { rememberView, useScreenLink } from "@/lib/filters"
+
+const AssistantPanel = React.lazy(() => import("@/components/assistant-panel").then((m) => ({ default: m.AssistantPanel })))
 
 const NAV = [
   { to: "/", label: "Network overview", icon: LayoutDashboardIcon, end: true },
@@ -160,7 +161,7 @@ export function AppShell() {
           <Separator orientation="vertical" className="mr-1 data-[orientation=vertical]:h-5" />
           <FreshnessIndicator />
           <div className="ml-auto flex items-center gap-1.5">
-            {replay ? <Button variant="outline" size="sm" onClick={leaveReplay}>Exit replay</Button> : <AssistantPanel />}
+            {replay ? <Button variant="outline" size="sm" onClick={leaveReplay}>Exit replay</Button> : <React.Suspense><AssistantPanel /></React.Suspense>}
             <RefreshControls />
             <ThemeToggle />
           </div>

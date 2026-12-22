@@ -1,3 +1,4 @@
+import type { OpsContext, OverviewSummary } from "@/lib/ops-types"
 // Thin fetch client for the FastAPI backend.
 // The browser always calls the same origin under /api; Vite (dev) and nginx
 // (Docker) proxy it to the backend, so no CORS configuration is needed.
@@ -23,6 +24,7 @@ import type {
   Granularity,
   InsightsStatus,
   IntradaySnapshot,
+  LiveMetrics,
   LiveStatus,
   MerchantBrief,
   MerchantDetail,
@@ -322,7 +324,15 @@ export function createApi(token: string | null) {
       ),
     intraday: (filters: ActivityFilters, signal?: AbortSignal) =>
       get<IntradaySnapshot>("/detection/intraday", f(filters), signal),
-    liveStatus: (signal?: AbortSignal) => get<LiveStatus>("/live/status", undefined, signal),
+    liveEvents: (signal: AbortSignal) =>
+      send("/live/events", { token, signal, accept: "text/event-stream" }),
+    liveMetrics: (signal?: AbortSignal) =>
+      get<LiveMetrics>("/live/metrics", undefined, signal),
+    opsContext: (filters: ActivityFilters, signal?: AbortSignal) =>
+      get<OpsContext>("/ops/context", f(filters), signal),
+    overviewSummary: (filters: ActivityFilters, signal?: AbortSignal) =>
+      get<OverviewSummary>("/ops/overview/summary", f(filters), signal),
+    liveStatus: (signal?: AbortSignal) => get<LiveStatus>("/live/status", { shared: true }, signal),
     detectionStatus: (signal?: AbortSignal) =>
       get<DetectionStatus>("/detection/status", undefined, signal),
     anomalies: (
@@ -373,8 +383,12 @@ export function createApi(token: string | null) {
       ),
     rootCause: (filters: ActivityFilters, day: string | null, signal?: AbortSignal) =>
       get<RootCauseData>("/ops/root-cause", { ...ops(filters), ...(day ? { day } : {}) }, signal),
-    merchantDirectory: (filters: ActivityFilters, signal?: AbortSignal) =>
-      get<MerchantDirectory>("/ops/merchants", ops(filters, true), signal),
+    merchantDirectory: (filters: ActivityFilters, signal?: AbortSignal, page?: { q: string; status: string; limit: number; offset: number }) =>
+      get<MerchantDirectory>("/ops/merchants", { ...ops(filters, true), ...page }, signal),
+    merchantExport: (filters: ActivityFilters, query: { q: string; status: string }) =>
+      download("/ops/merchants.csv", {
+        token, params: { ...ops(filters, true), ...query }, fallbackName: "merchants-health.csv", accept: "text/csv",
+      }),
     merchantOps: (id: string, filters: ActivityFilters, signal?: AbortSignal, anomalyId?: string) =>
       get<MerchantOps>(`/ops/merchants/${encodeURIComponent(id)}`, { ...ops(filters), anomaly_id: anomalyId }, signal),
     dayHours: (id: string, day: string, signal?: AbortSignal, anomalyId?: string) =>

@@ -1,4 +1,6 @@
 import { useQuery } from "@tanstack/react-query"
+import { Link } from "react-router"
+import { useFilterLink } from "@/lib/filters"
 
 import { StaleBanner } from "@/components/states"
 import { Badge } from "@/components/ui/badge"
@@ -57,12 +59,17 @@ export function IntradayReadout({ data }: { data: IntradaySnapshot }) {
   )
 }
 
-export function IntradayPanel({ filters }: { filters: ActivityFilters }) {
+export function useIntraday(filters: ActivityFilters) {
   const api = useApi()
-  const query = useQuery({
+  return useQuery({
     queryKey: ["intraday", filters],
     queryFn: ({ signal }) => api.intraday(filters, signal),
   })
+}
+
+export function IntradayPanel({ filters }: { filters: ActivityFilters }) {
+  const query = useIntraday(filters)
+  const link = useFilterLink()
   const data = query.data
   if (!data && !query.isError) return null
   if (data?.state === "outside_period" || data?.state === "disabled") return null
@@ -86,12 +93,17 @@ export function IntradayPanel({ filters }: { filters: ActivityFilters }) {
         {!data && <p role="status" className="text-muted-foreground">Intraday predictions are unavailable.</p>}
         {status && <p role="status" className="text-muted-foreground">{status}</p>}
         {signals.length > 0 && (
-          <ul className="divide-y">
+          <ul className="max-h-72 divide-y overflow-y-auto">
             {signals.map((item) => (
               <li key={item.merchant_id} className="flex flex-wrap gap-x-3 gap-y-1 py-2">
-                <strong>{item.merchant_id}</strong>
+                <Link className="font-semibold underline-offset-4 hover:underline" to={link(`/merchants/${encodeURIComponent(item.merchant_id)}`)}>
+                  {item.merchant_id}
+                </Link>
+                {item.merchant_category && <span className="text-muted-foreground">{item.merchant_category}</span>}
                 <span>{item.signal && SIGNALS[item.signal]}</span>
-                <span className="text-muted-foreground">{observation(item)}</span>
+                <span className="text-muted-foreground">
+                  {observation(item)} · {item.reference_days} comparable days
+                </span>
               </li>
             ))}
           </ul>
@@ -102,6 +114,9 @@ export function IntradayPanel({ filters }: { filters: ActivityFilters }) {
         {data?.state === "current" && !data.items.length && (
           <p className="text-muted-foreground">No merchants in this view have activity or a usable baseline.</p>
         )}
+        {data?.items.length ? (
+          <p className="text-muted-foreground">{fmtInt(data.items.length - insufficient)} of {fmtInt(data.items.length)} merchants evaluated.</p>
+        ) : null}
         {insufficient > 0 && (
           <p className="text-muted-foreground">{fmtInt(insufficient)} merchants have insufficient history.</p>
         )}

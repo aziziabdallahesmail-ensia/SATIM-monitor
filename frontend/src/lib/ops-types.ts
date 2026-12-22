@@ -1,72 +1,14 @@
 // Operator screens computed by the backend from the AI engine's stored results
 // (backend/src/technocraft_backend/operations.py).
 
-import type { Context } from "@/lib/types"
+import type { components } from "@/lib/generated/main"
 
-export type OpsContext = Context & {
-  evaluated_through?: string | null
-  test_period?: { start_date: string; end_date: string }
-  train_period?: { start_date: string; end_date: string }
-}
-
-export interface OpsKpis {
-  transactions: number
-  accepted_value: number | null
-  rejection_rate: number | null
-  anomalous_days: number
-  merchants_affected: number
-  episodes: number
-}
-
-export interface OpsKpiSet {
-  current: OpsKpis
-  /** Null when the data has no earlier period of equal length (see `comparison`). */
-  previous: OpsKpis | null
-  change: Partial<Record<keyof OpsKpis, number | null>>
-  comparison?: { available: boolean; start_date: string; end_date: string; data_start: string }
-}
-
-export interface MapCell {
-  score: number | null
-  flagged: number
-  signal: string | null
-  actual: number
-  expected: number | null
-  episode: string | null
-}
-
-export interface OverviewData {
-  context: OpsContext
-  /** Set when channel/status filters narrowed the page to merchants with matching transactions. */
-  transaction_scope: { payment_channel: string | null; transaction_status: string | null; merchants: number } | null
-  kpis: OpsKpiSet
-  situation: { level: "calm" | "watch" | "incident"; headline: string; details: string[] }
-  daily: { date: string; actual: number; expected: number | null; low: number | null; high: number | null; flagged_merchants: number; holiday: string | null }[]
-  map: {
-    days: string[]
-    holidays: Record<string, string>
-    rows: { merchant_id: string; category: string; days: (MapCell | null)[] }[]
-    threshold_open: number
-    threshold_extend: number
-  }
-  by_type: { signal: string; label: string; owner: string | null; days: number; episodes: number }[]
-  channels: { channel: string; payments: number; rejected: number; rate: number | null }[]
-  priorities: {
-    rank: number
-    incident_id: string
-    title: string
-    scope: string
-    status: string
-    owner: string | null
-    priority_score: number | null
-    impact_dzd: number | null
-    start: string
-    end: string
-    n_merchants: number
-    anomaly_ids: string[]
-    official_type: string
-  }[]
-}
+export type OpsContext = components["schemas"]["OpsContext"]
+export type OpsKpis = components["schemas"]["OpsKpis"]
+export type OpsKpiSet = components["schemas"]["OpsKpiSet"]
+export type MapCell = components["schemas"]["MapCell"]
+export type OverviewData = components["schemas"]["OverviewData"]
+export type OverviewSummary = components["schemas"]["OverviewSummary"]
 
 export interface RateCell {
   rate: number | null
@@ -108,7 +50,8 @@ export interface MerchantHealth {
 export interface MerchantDirectory {
   context: OpsContext
   days: string[]
-  counts: Record<"Healthy" | "Under watch" | "Needs action", number>
+  counts: Partial<Record<HealthStatus, number>>
+  total?: number | null
   items: MerchantHealth[]
 }
 

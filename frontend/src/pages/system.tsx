@@ -65,8 +65,20 @@ export function SystemPage() {
               <Stat label="Pending publication" value={fmtInt(s.pending_publications)} />
               <Stat label="Labels ingested" value={`${fmtInt(s.ingested_labels)} / ${fmtInt(s.source_labels)}`} />
               <Stat label="Unprocessed source rows" value={fmtInt(s.unprocessed_source_transactions)} />
+              <Stat label="Last completed detection" value={s.last_detection_seconds == null ? "—" : `${Math.round(s.last_detection_seconds)} s`} />
               <Stat label="Processing p95" value={s.processing_p95_ms != null ? `${Math.round(s.processing_p95_ms)} ms` : "—"} hint="Live events, last 1,000" />
             </section>
+            {s.stored_bytes && (
+              <Card>
+                <CardHeader><CardTitle>Database storage</CardTitle></CardHeader>
+                <CardContent className="grid grid-cols-2 gap-3 md:grid-cols-3">
+                  {Object.entries(s.stored_bytes).map(([relation, bytes]) => (
+                    <Stat key={relation} label={humanize(relation.split(".").at(-1) ?? relation)}
+                      value={`${fmtInt(bytes / 1024 / 1024)} MiB`} />
+                  ))}
+                </CardContent>
+              </Card>
+            )}
             <Card>
               <CardHeader>
                 <CardTitle>Processing workers</CardTitle>

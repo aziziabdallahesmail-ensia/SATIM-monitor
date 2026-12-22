@@ -4,7 +4,6 @@ import {
   ArrowLeftIcon,
   CheckCircle2Icon,
   DownloadIcon,
-  FileDownIcon,
   FileTextIcon,
   RotateCcwIcon,
 } from "lucide-react"
@@ -263,28 +262,6 @@ function MultiFilterSelect({
         </SelectGroup>
       </SelectContent>
     </Select>
-  )
-}
-
-export function ExportReportButton() {
-  const [open, setOpen] = React.useState(false)
-  // A new key per opening remounts the dialog, so it always starts from the dashboard's filters.
-  const [session, setSession] = React.useState(0)
-  return (
-    <>
-      <Button
-        variant="outline"
-        className="h-9 bg-card font-medium"
-        onClick={() => {
-          setSession((n) => n + 1)
-          setOpen(true)
-        }}
-      >
-        <FileDownIcon data-icon="inline-start" />
-        Export report
-      </Button>
-      <ExportReportDialog key={session} open={open} onOpenChange={setOpen} />
-    </>
   )
 }
 

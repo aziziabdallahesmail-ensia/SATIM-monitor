@@ -1,17 +1,15 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query"
 import { ActivityIcon, BanknoteIcon, ChevronRightIcon, FilterIcon, PercentIcon, StoreIcon } from "lucide-react"
-import { useState } from "react"
+import { lazy, Suspense, useEffect, useRef, useState } from "react"
 import { Link } from "react-router"
 
 import { PageHeader } from "@/components/app-shell"
-import { IntradayPanel } from "@/components/intraday-panel"
-import { ExportReportButton } from "@/components/export-report-dialog"
+import { IntradayPanel, useIntraday } from "@/components/intraday-panel"
+import { ExportReportButton } from "@/components/export-report-button"
 import { FilterBar } from "@/components/filter-bar"
 import { compareWith, KpiCard } from "@/components/kpi"
 import { GlowCard } from "@/components/motion"
-import { ExpectedChart, ExpectedLegend } from "@/components/ops-charts"
 import { ErrorState, StaleBanner } from "@/components/states"
-import { TransactionSheet } from "@/components/transaction-sheet"
 import { StatusBadge } from "@/components/badges"
 import { useLiveStatus } from "@/hooks/use-live-refresh"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -22,8 +20,9 @@ import { useApi } from "@/lib/auth"
 import { useFilterLink, useFilters } from "@/lib/filters"
 import { displayKey, fmtBigAmount, fmtDate, fmtDateTime, fmtInt, fmtMoney, fmtPercent, humanize } from "@/lib/format"
 import type { ActivityFilters } from "@/lib/types"
-import type { OverviewData } from "@/lib/ops-types"
-import { cn } from "cn"
+import type { HealthStatus, OverviewSummary } from "@/lib/ops-types"
+const NetworkExpected = lazy(() => import("./dashboard-activity").then((m) => ({ default: m.NetworkExpected })))
+const TransactionSheet = lazy(() => import("@/components/transaction-sheet").then((m) => ({ default: m.TransactionSheet })))
 
 /* ------------------------------------------------------------------ */
 /* Overview (AI engine results)                                        */
@@ -41,11 +40,17 @@ const STATUS_COLOR: Record<string, string> = {
   Resolved: "var(--status-good)",
 }
 
-function SituationBanner({ data }: { data: OverviewData }) {
+function SituationBanner({ data, filters }: { data: OverviewSummary; filters: ActivityFilters }) {
   const link = useFilterLink()
-  const level = LEVEL[data.situation.level]
+  const intraday = useIntraday(filters).data
+  const signals = intraday?.items.filter((item) => item.signal).length ?? 0
+  const delayed = intraday?.state === "stale" || intraday?.state === "ingestion_delayed"
+  const pending = (!intraday && data.context.evaluated_through === null) || intraday?.state === "waiting"
+  const limited = intraday?.items.some((item) => item.state === "insufficient_history")
+  const level = delayed || (signals > 0 && data.situation.level === "calm") || pending || limited
+    ? LEVEL.watch : LEVEL[data.situation.level]
   const details = data.situation.details
-  const { evaluated_through, filters } = data.context
+  const { evaluated_through } = data.context
   const awaiting = evaluated_through !== undefined &&
     (!evaluated_through || Boolean(filters.start_date && evaluated_through < filters.start_date))
   return (
@@ -54,9 +59,9 @@ function SituationBanner({ data }: { data: OverviewData }) {
         <div className="flex min-w-0 flex-col gap-1">
           <span className="inline-flex items-center gap-2 text-sm font-semibold">
             <span className="size-2.5 rounded-full" style={{ background: level.color }} aria-hidden />
-            {awaiting ? "Confirmed detection" : level.title}
+            {delayed ? "Results may be outdated" : signals ? `${signals} provisional warning${signals === 1 ? "" : "s"}` : awaiting || pending ? "Detection pending" : limited ? "Limited baseline coverage" : level.title}
           </span>
-          <p className="text-lg font-semibold tracking-tight">{data.situation.headline}</p>
+          <p className="text-lg font-semibold tracking-tight">{data.situation.level === "calm" && (signals || delayed || limited || pending) ? "Review detection coverage and current warnings" : data.situation.headline}</p>
           {details.map((detail) => <p key={detail} className="text-sm text-muted-foreground">{detail}</p>)}
         </div>
         <Button size="sm" variant="outline" nativeButton={false} render={<Link to={link("/triage")} />} className="shrink-0">
@@ -68,7 +73,7 @@ function SituationBanner({ data }: { data: OverviewData }) {
   )
 }
 
-function Kpis({ data }: { data: OverviewData }) {
+function Kpis({ data }: { data: OverviewSummary }) {
   const { current: c, previous: p, change, comparison } = data.kpis
   const prev = "previous period"
   const cmp = (v: number | null | undefined, text: () => string) => compareWith(comparison, v, () => `${prev}: ${text()}`, fmtDate)
@@ -82,7 +87,7 @@ function Kpis({ data }: { data: OverviewData }) {
   )
 }
 
-function NeedsAttention({ data }: { data: OverviewData }) {
+function NeedsAttention({ data }: { data: OverviewSummary }) {
   const link = useFilterLink()
   const open = data.priorities.filter((p) => p.status !== "Resolved").slice(0, 3)
   return (
@@ -125,27 +130,8 @@ function NeedsAttention({ data }: { data: OverviewData }) {
   )
 }
 
-function NetworkExpected({ data }: { data: OverviewData }) {
-  return (
-    <GlowCard index={6} className="xl:col-span-7">
-      <CardHeader>
-        <CardTitle>Network activity vs expected</CardTitle>
-        <CardDescription>Transactions per day, all merchants</CardDescription>
-      </CardHeader>
-      <CardContent className="flex flex-col gap-3">
-        <ExpectedLegend flaggedLabel="3+ merchants flagged" />
-        <ExpectedChart
-          className="h-64 w-full"
-          flaggedLabel="Merchants flagged"
-          points={data.daily.map((d) => ({ date: d.date, actual: d.actual, expected: d.expected, low: d.low, high: d.high, flagged: d.flagged_merchants >= 3, holiday: d.holiday, note: `${d.flagged_merchants}` }))}
-        />
-      </CardContent>
-    </GlowCard>
-  )
-}
-
 /** Channel and status cannot split merchant-day engine scores: say what the page shows instead. */
-function ScopeNote({ scope }: { scope: NonNullable<OverviewData["transaction_scope"]> }) {
+function ScopeNote({ scope }: { scope: NonNullable<OverviewSummary["transaction_scope"]> }) {
   const what = [scope.payment_channel && displayKey(scope.payment_channel), scope.transaction_status && `${displayKey(scope.transaction_status).toLowerCase()} transactions`]
     .filter(Boolean)
     .join(" · ")
@@ -166,6 +152,13 @@ function ScopeNote({ scope }: { scope: NonNullable<OverviewData["transaction_sco
 function ProcessingStatus() {
   // The shell owns polling. This observer consumes the same cached status.
   const status = useLiveStatus(false, false)
+  const api = useApi()
+  const metrics = useQuery({
+    queryKey: ["live-metrics"],
+    queryFn: ({ signal }) => api.liveMetrics(signal),
+    refetchInterval: 15_000,
+    staleTime: 15_000,
+  })
   const data = status.data
   if (!data) return null
   const { ingestion, detection, replay } = data
@@ -182,6 +175,15 @@ function ProcessingStatus() {
       {detection.mode === "database" && detection.pending && detection.completed_through && (
         <span className="text-muted-foreground">Updated detection pending</span>
       )}
+      {!replay && metrics.data && (
+        <>
+          <span>{metrics.data.payments_per_second.toFixed(1)} live payments/s</span>
+          {metrics.data.publication_p95_ms !== null && (
+            <span>{(metrics.data.publication_p95_ms / 1000).toFixed(1)} s publication delay (p95)</span>
+          )}
+          <span>{fmtInt(metrics.data.pending_publications)} awaiting publication</span>
+        </>
+      )}
       {replay && <strong>{humanize(replay.phase)} · {fmtInt(replay.cursor)} / {fmtInt(Number(replay.total))} replayed</strong>}
     </div>
   )
@@ -191,18 +193,28 @@ function RecentTransactions({ filters }: { filters: ActivityFilters }) {
   const api = useApi()
   const link = useFilterLink()
   const [selected, setSelected] = useState<number | null>(null)
+  const [paused, setPaused] = useState(false)
+  const [held, setHeld] = useState<number[]>([])
   const query = useQuery({
     queryKey: ["recent-transactions", filters],
+    enabled: !paused,
     queryFn: ({ signal }) => api.transactions(filters, {
       sort_by: "transaction_id", order: "desc", limit: 10,
     }, signal),
   })
+  const latest = query.data?.items ?? []
   return (
     <GlowCard index={7} className="xl:col-span-7">
       <CardHeader>
         <CardTitle>Recent transactions</CardTitle>
         <CardDescription>Latest payments processed in this view</CardDescription>
-        <CardAction>
+        <CardAction className="flex flex-wrap">
+          <Button variant="ghost" size="sm" onClick={() => {
+            setHeld(latest.map((tx) => tx.transaction_id))
+            setPaused(!paused)
+          }}>
+            {paused ? "Show new payments" : "Pause updates"}
+          </Button>
           <Button variant="ghost" size="sm" nativeButton={false} render={<Link to={link("/transactions")} />}>
             View all <ChevronRightIcon data-icon="inline-end" />
           </Button>
@@ -215,7 +227,7 @@ function RecentTransactions({ filters }: { filters: ActivityFilters }) {
         {query.data?.items.length === 0 && <p className="py-4 text-sm text-muted-foreground">No processed payments match these filters.</p>}
         {query.data && (
           <ul className="divide-y">
-            {query.data.items.map((tx) => (
+            {latest.filter((tx) => !paused || held.includes(tx.transaction_id)).map((tx) => (
               <li key={tx.transaction_id}>
                 <button type="button" onClick={() => setSelected(tx.transaction_id)}
                   className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 py-2 text-left text-sm hover:bg-muted/40">
@@ -224,6 +236,7 @@ function RecentTransactions({ filters }: { filters: ActivityFilters }) {
                     <span className="block text-xs text-muted-foreground">{fmtDateTime(tx.timestamp)} · {displayKey(tx.payment_channel)}</span>
                   </span>
                   <StatusBadge status={tx.transaction_status} />
+                  {tx.processing_state === "pending" && <span className="text-xs text-muted-foreground">Pending publication</span>}
                   <span className="font-mono tabular-nums">{fmtMoney(tx.amount)}</span>
                   <ChevronRightIcon className="size-4 text-muted-foreground" />
                 </button>
@@ -232,7 +245,47 @@ function RecentTransactions({ filters }: { filters: ActivityFilters }) {
           </ul>
         )}
       </CardContent>
-      <TransactionSheet id={selected} onClose={() => setSelected(null)} />
+      {selected !== null && <Suspense><TransactionSheet id={selected} onClose={() => setSelected(null)} /></Suspense>}
+    </GlowCard>
+  )
+}
+
+function DashboardActivity({ data }: { data: OverviewSummary }) {
+  const target = useRef<HTMLDivElement>(null)
+  const [visible, setVisible] = useState(typeof IntersectionObserver === "undefined")
+  useEffect(() => {
+    if (visible || !target.current) return
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry?.isIntersecting) setVisible(true)
+    })
+    observer.observe(target.current)
+    return () => observer.disconnect()
+  }, [visible])
+  const placeholder = <Skeleton className="h-64" />
+  return (
+    <div ref={target} className="min-w-0 xl:col-span-7">
+      {visible ? <Suspense fallback={placeholder}><NetworkExpected data={data} /></Suspense> : placeholder}
+    </div>
+  )
+}
+
+function MerchantHealth({ data }: { data: OverviewSummary }) {
+  const link = useFilterLink()
+  const statuses: HealthStatus[] = ["Healthy", "Under watch", "Needs action", "Unknown"]
+  return (
+    <GlowCard index={8} className="xl:col-span-5">
+      <CardHeader><CardTitle>Merchant health</CardTitle></CardHeader>
+      <CardContent className="grid grid-cols-2 gap-3">
+        {statuses.map((status) => {
+          const url = link("/merchants")
+          return (
+            <Link key={status} to={`${url}${url.includes("?") ? "&" : "?"}status=${encodeURIComponent(status)}`} className="rounded-lg border p-3 hover:bg-muted">
+              <span className="block text-sm">{status}</span>
+              <strong>{fmtInt(data.merchant_health?.[status] ?? 0)}</strong>
+            </Link>
+          )
+        })}
+      </CardContent>
     </GlowCard>
   )
 }
@@ -242,7 +295,7 @@ export function DashboardPage() {
   const { filters } = useFilters()
   const query = useQuery({
     queryKey: ["ops-overview", filters],
-    queryFn: ({ signal }) => api.overview(filters, signal),
+    queryFn: ({ signal }) => api.overviewSummary(filters, signal),
     placeholderData: keepPreviousData,
   })
   const d = query.data
@@ -256,7 +309,6 @@ export function DashboardPage() {
         <FilterBar context={d?.context} />
       </PageHeader>
       <ProcessingStatus />
-      <IntradayPanel filters={filters} />
       <StaleBanner query={query} />
       {query.isPending ? (
         <div className="flex flex-col gap-5">
@@ -268,14 +320,16 @@ export function DashboardPage() {
         <ErrorState error={query.error} onRetry={() => query.refetch()} />
       ) : (
         d && (
-          <div className={cn("flex flex-col gap-5 transition-opacity", query.isFetching && "opacity-70")}>
+          <div className="flex flex-col gap-5">
             {d.transaction_scope && <ScopeNote scope={d.transaction_scope} />}
-            <SituationBanner data={d} />
+            <SituationBanner data={d} filters={filters} />
+            <IntradayPanel filters={filters} />
             <Kpis data={d} />
             <section className="grid grid-cols-1 gap-5 xl:grid-cols-12">
-              <NetworkExpected data={d} />
+              <DashboardActivity data={d} />
               <NeedsAttention data={d} />
-              <RecentTransactions filters={d.context.filters} />
+              <RecentTransactions key={JSON.stringify(d.context.filters)} filters={d.context.filters} />
+              <MerchantHealth data={d} />
             </section>
           </div>
         )

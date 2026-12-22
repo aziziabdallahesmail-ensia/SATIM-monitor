@@ -17,7 +17,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { ApiError } from "@/lib/api"
 import { useApi } from "@/lib/auth"
 import { useUrlState } from "@/lib/filters"
-import { fmtDateTime, fmtInt } from "@/lib/format"
+import { fmtDateTime, fmtInt, fmtPercent } from "@/lib/format"
 import type { ActivityFilters, ForecastData, ForecastDriver, ForecastPoint, ForecastTarget } from "@/lib/types"
 import { cn } from "cn"
 
@@ -52,7 +52,6 @@ function Unavailable({ message }: { message: string }) {
           <CpuIcon />
         </EmptyMedia>
         <EmptyTitle>The forecast is not ready yet</EmptyTitle>
-        <EmptyDescription>Please ask the technical team to run the forecasting model, then reload this page.</EmptyDescription>
         <EmptyDescription className="font-mono text-xs break-words">{message}</EmptyDescription>
       </EmptyHeader>
     </Empty>
@@ -160,7 +159,9 @@ export function ForecastPage() {
   const fmt = valueFmt(target)
   const s = d ? summary(d) : null
   const drivers = d?.merchant_id ? (d.forecast.find((f) => f.drivers?.length)?.drivers ?? null) : null
-  const coverage = typeof d?.metrics?.coverage80_calibrated === "number" ? (d.metrics.coverage80_calibrated as number) : null
+  const coverage = d?.merchant_id
+    ? d.scope_metrics?.coverage80
+    : typeof d?.metrics?.coverage80_calibrated === "number" ? d.metrics.coverage80_calibrated : null
   const what = target === "amt_acc" ? "accepted payment value" : "number of transactions"
   return (
     <>
@@ -204,9 +205,10 @@ export function ForecastPage() {
         <Unavailable message={(query.error as ApiError).message} />
       ) : query.isError ? (
         <ErrorState error={query.error} onRetry={() => query.refetch()} />
+      ) : !s ? (
+        <Unavailable message={merchant ? "This merchant has no forecast for the selected measure." : "No network forecast has been published for this measure."} />
       ) : (
-        d &&
-        s && (
+        d && (
           <>
             <section className="grid grid-cols-2 gap-3 lg:grid-cols-4">
               <StatTile
@@ -217,9 +219,9 @@ export function ForecastPage() {
               <StatTile label="Busiest day" value={format(parseISO(s.busiest.date), "EEEE d MMM")} sub={`about ${fmt(s.busiest.p50)}`} />
               <StatTile label="Quietest day" value={format(parseISO(s.quietest.date), "EEEE d MMM")} sub={`about ${fmt(s.quietest.p50)}`} />
               <StatTile
-                label="How reliable"
-                value={coverage !== null ? `${Math.round(coverage * 10)} days out of 10` : "—"}
-                sub="fall inside the likely range"
+                label={d.merchant_id ? "Merchant backtest coverage" : "Backtest coverage across merchants"}
+                value={fmtPercent(coverage)}
+                sub="Share of observations inside the likely range"
               />
             </section>
 
@@ -317,7 +319,7 @@ export function ForecastPage() {
             <p className="flex items-start gap-2 text-xs text-muted-foreground">
               <InfoIcon className="mt-0.5 size-3.5 shrink-0" />
               Expected values describe a normal week: they are learned from past days without incidents, so a real day far outside the likely range deserves a look. Forecast
-              produced by the platform's AI model (Transformer + Timestral) on {d.origin ? format(parseISO(d.origin), "d MMMM yyyy") : "the latest data"}.
+              uses {d.members?.map((model) => model === "lightgbm_quantile" ? "LightGBM quantile" : model).join(", ") || "the published model"}. {d.origin && `Data through ${format(parseISO(d.origin), "d MMMM yyyy")}.`} {d.stale && "A newer detection run is available. The forecast is awaiting an update."}
             </p>
           </>
         )

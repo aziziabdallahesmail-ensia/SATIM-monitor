@@ -49,13 +49,13 @@ export function Delta({
  * equal length (a period starting with the data: historical, whole dataset).
  */
 export function compareWith(
-  comparison: { available: boolean; data_start: string } | undefined,
+  comparison: { available: boolean; data_start: string | null } | null | undefined,
   change: number | null | undefined,
   previous: () => string,
   dataStart: (iso: string) => string
 ): { change?: number | null; previous?: string; note?: string } {
   if (comparison && !comparison.available)
-    return { note: `No earlier data to compare · data starts ${dataStart(comparison.data_start)}` }
+    return { note: comparison.data_start ? `No earlier data to compare · data starts ${dataStart(comparison.data_start)}` : "No earlier data to compare" }
   return { change: change === null || change === undefined ? null : change * 100, previous: previous() }
 }
 

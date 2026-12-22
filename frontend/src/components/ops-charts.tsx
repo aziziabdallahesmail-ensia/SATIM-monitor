@@ -16,7 +16,7 @@ const FLAG = "var(--status-critical)"
 
 export interface ExpectedPoint {
   date: string
-  actual: number
+  actual: number | null
   expected: number | null
   low: number | null
   high: number | null
@@ -58,7 +58,7 @@ export function ExpectedLegend({ flaggedLabel = "Flagged day" }: { flaggedLabel?
 }
 
 /** Observed activity against the engine's expected level and normal band. */
-export function ExpectedChart({ points, onPointClick, className = "h-72 w-full", flaggedLabel = "Flagged day" }: { points: ExpectedPoint[]; onPointClick?: (p: ExpectedPoint) => void; className?: string; flaggedLabel?: string }) {
+export function ExpectedChart({ points, onPointClick, className = "h-72 w-full", flaggedLabel = "Flagged day", hourly = false }: { points: ExpectedPoint[]; onPointClick?: (p: ExpectedPoint) => void; className?: string; flaggedLabel?: string; hourly?: boolean }) {
   const rows = points.map((p) => ({ ...p, band: p.low !== null && p.high !== null ? [p.low, p.high] : null, dot: p.flagged ? p.actual : null }))
   const config = {
     actual: { label: "Actual", color: ACTUAL },
@@ -86,7 +86,7 @@ export function ExpectedChart({ points, onPointClick, className = "h-72 w-full",
           </linearGradient>
         </defs>
         <CartesianGrid vertical={false} strokeOpacity={0.5} />
-        <XAxis dataKey="date" tickLine={false} axisLine={false} tickMargin={8} minTickGap={24} tickFormatter={(v: string) => format(parseISO(v), "d MMM")} />
+        <XAxis dataKey="date" tickLine={false} axisLine={false} tickMargin={8} minTickGap={24} tickFormatter={(v: string) => hourly ? v : format(parseISO(v), "d MMM")} />
         <YAxis tickLine={false} axisLine={false} width={44} tickFormatter={(v: number) => fmtCompact(v)} />
         {points
           .filter((p) => p.holiday)
@@ -99,7 +99,7 @@ export function ExpectedChart({ points, onPointClick, className = "h-72 w-full",
               hideIndicator
               labelFormatter={(_, payload) => {
                 const p = payload?.[0]?.payload as ExpectedPoint | undefined
-                return p ? `${format(parseISO(p.date), "EEEE d MMM yyyy")}${p.holiday ? ` · ${p.holiday}` : ""}` : ""
+                return p ? `${hourly ? p.date : format(parseISO(p.date), "EEEE d MMM yyyy")}${p.holiday ? ` · ${p.holiday}` : ""}` : ""
               }}
               formatter={(value, name, item) => {
                 const p = item.payload as ExpectedPoint

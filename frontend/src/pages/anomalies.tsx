@@ -113,11 +113,11 @@ export function AnomaliesPage() {
   const size = 50
   // engine period (default: whole dataset, or the chosen split's period) shared with the Overview, so both screens agree
   const ctx = useQuery({
-    queryKey: ["ops-overview", filters],
-    queryFn: ({ signal }) => api.overview(filters, signal),
+    queryKey: ["ops-context", filters],
+    queryFn: ({ signal }) => api.opsContext(filters, signal),
     placeholderData: keepPreviousData,
   })
-  const period = ctx.data?.context.filters
+  const period = ctx.data?.filters
   const scoped = period ? { ...filters, start_date: period.start_date ?? undefined, end_date: period.end_date ?? undefined } : filters
 
   const exportAll = async () => {
@@ -194,7 +194,7 @@ export function AnomaliesPage() {
         }
       >
         <div className="flex flex-wrap items-center gap-2">
-          <FilterBar context={ctx.data?.context} hide={["transaction_status", "payment_channel", "source_split"]} />
+          <FilterBar context={ctx.data} hide={["transaction_status", "payment_channel", "source_split"]} />
           <Select
             items={[
               { value: ALL, label: "All types" },

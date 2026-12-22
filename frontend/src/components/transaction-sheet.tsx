@@ -141,12 +141,10 @@ function MerchantContext({ id, amount }: { id: number; amount: string }) {
       </p>
     )
   const c = query.data
-  if (!c.usual.transaction_count)
+  if (!c.reference_days || !c.usual.transaction_count)
     return (
       <p className="text-sm text-muted-foreground">
-        No activity in the {c.baseline_days} days before {fmtDate(c.day)}. This
-        merchant may be newly onboarded, so there is no usual level to compare
-        with yet.
+        No comparable activity in the {c.baseline_days} days before {fmtDate(c.day)}.
       </p>
     )
   const day = format(parseISO(c.day), "d MMM")

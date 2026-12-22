@@ -1,4 +1,6 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query"
+import { useEffect, useState } from "react"
+import { toast } from "sonner"
+import { keepPreviousData, useMutation, useQuery } from "@tanstack/react-query"
 import { format, parseISO } from "date-fns"
 import { HeartPulseIcon, SearchIcon, StoreIcon, XIcon } from "lucide-react"
 import { useNavigate } from "react-router"
@@ -6,7 +8,7 @@ import { useNavigate } from "react-router"
 import { PageHeader } from "@/components/app-shell"
 import { FilterBar } from "@/components/filter-bar"
 import { EmptyState, ErrorState, StaleBanner, TableSkeleton } from "@/components/states"
-import { downloadCsv, ExportButton, rowProps, ShowMore, useShowMore } from "@/components/table-tools"
+import { ExportButton, Pager, rowProps } from "@/components/table-tools"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -14,7 +16,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { useApi } from "@/lib/auth"
 import { useFilterLink, useFilters, useUrlState } from "@/lib/filters"
 import { fmtDate, fmtInt, fmtMoney } from "@/lib/format"
-import type { HealthStatus, MerchantHealth } from "@/lib/ops-types"
+import type { HealthStatus } from "@/lib/ops-types"
 import { cn } from "cn"
 
 export const HEALTH_COLOR: Record<HealthStatus, string> = {
@@ -56,7 +58,7 @@ export function Sparkline({ values, flagged, width = 132, height = 30 }: { value
   )
 }
 
-const STATUSES: HealthStatus[] = ["Needs action", "Under watch", "Healthy"]
+const STATUSES: HealthStatus[] = ["Needs action", "Under watch", "Healthy", "Unknown"]
 
 export function MerchantsPage() {
   const api = useApi()
@@ -65,16 +67,36 @@ export function MerchantsPage() {
   const navigate = useNavigate()
   const [q, setQ] = useUrlState<string>("q", "")
   const [status, setStatus] = useUrlState<string>("status", "")
+  const [pageText, setPage] = useUrlState<string>("page", "1")
+  const page = Math.max(1, Number.parseInt(pageText, 10) || 1)
+  const [search, setSearch] = useState(q)
+  useEffect(() => {
+    const timer = setTimeout(() => setSearch(q), 300)
+    return () => clearTimeout(timer)
+  }, [q])
+  const size = 50
   const query = useQuery({
-    queryKey: ["ops-merchants", filters.start_date, filters.end_date, filters.merchant_category],
-    queryFn: ({ signal }) => api.merchantDirectory(filters, signal),
+    queryKey: ["ops-merchants", filters.start_date, filters.end_date, filters.merchant_category, search, status, page],
+    queryFn: ({ signal }) => api.merchantDirectory(filters, signal, {
+      q: search, status, limit: size, offset: (page - 1) * size,
+    }),
     placeholderData: keepPreviousData,
   })
+  const exporter = useMutation({
+    mutationFn: () => api.merchantExport(filters, { q: search, status }),
+    onSuccess: ({ blob, filename }) => {
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement("a")
+      link.href = url
+      link.download = filename
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+    },
+    onError: () => toast.error("Merchant export failed"),
+  })
   const d = query.data
-  const items: MerchantHealth[] = (d?.items ?? []).filter(
-    (m) => (!q || m.merchant_id.toLowerCase().includes(q.toLowerCase()) || m.category.toLowerCase().includes(q.toLowerCase())) && (!status || m.status === status)
-  )
-  const reveal = useShowMore(items, JSON.stringify([q, status, filters.start_date, filters.end_date, filters.merchant_category]))
+  const items = d?.items ?? []
+  const total = d?.total ?? 0
   const first = d?.days[0]
   const last = d?.days[d.days.length - 1]
   return (
@@ -84,14 +106,14 @@ export function MerchantsPage() {
       </PageHeader>
       <StaleBanner query={query} />
       {d && (
-        <section className="grid grid-cols-3 gap-3">
+        <section className="grid grid-cols-2 gap-3 md:grid-cols-4">
           {STATUSES.map((s) => {
             const active = status === s
             return (
               <button
                 key={s}
                 type="button"
-                onClick={() => setStatus(active ? null : s)}
+                onClick={() => setStatus(active ? null : s, { resetPage: true })}
                 aria-pressed={active}
                 className={cn("flex items-center gap-3 rounded-xl bg-tile p-3.5 text-left transition hover:ring-1 hover:ring-border", active && "ring-2 ring-foreground/60")}
               >
@@ -110,7 +132,7 @@ export function MerchantsPage() {
           <div className="flex flex-wrap items-center gap-2">
             <div className="relative w-full max-w-xs">
               <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-              <Input value={q} onChange={(e) => setQ(e.target.value || null)} placeholder="Search merchant or category" className="pl-8" aria-label="Search merchants" />
+              <Input value={q} onChange={(e) => setQ(e.target.value || null, { resetPage: true })} placeholder="Search merchant or category" className="pl-8" aria-label="Search merchants" />
             </div>
             {(q || status) && (
               <Button variant="ghost" size="sm" onClick={() => (setQ(null), setStatus(null))}>
@@ -118,26 +140,8 @@ export function MerchantsPage() {
                 Clear
               </Button>
             )}
-            <span className="ml-auto text-sm text-muted-foreground">{fmtInt(items.length)} merchants</span>
-            <ExportButton
-              disabled={!items.length}
-              onClick={() =>
-                downloadCsv(
-                  "merchants-health.csv",
-                  items.map((m) => ({
-                    merchant_id: m.merchant_id,
-                    category: m.category,
-                    health: m.health,
-                    status: m.status,
-                    transactions: m.transactions,
-                    accepted_value_dzd: m.accepted_value,
-                    anomaly_days: m.anomaly_days,
-                    episodes: m.episodes,
-                    last_flagged: m.last_flagged,
-                  }))
-                )
-              }
-            />
+            <span className="ml-auto text-sm text-muted-foreground">{fmtInt(total)} merchants</span>
+            <ExportButton disabled={!total || exporter.isPending} onClick={() => exporter.mutate()} label="Export matches" />
           </div>
           {query.isPending ? (
             <TableSkeleton />
@@ -168,7 +172,7 @@ export function MerchantsPage() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {reveal.visible.map((m) => (
+                  {items.map((m) => (
                     <TableRow key={m.merchant_id} {...rowProps(() => navigate(link(`/merchants/${encodeURIComponent(m.merchant_id)}`)))}>
                       <TableCell className="pl-4">
                         <HealthRing value={m.health} status={m.status} />
@@ -204,7 +208,7 @@ export function MerchantsPage() {
                 </TableBody>
               </Table>
               </div>
-              <ShowMore state={reveal} noun="merchants" />
+              <Pager total={total} page={page} pageSize={size} onPage={(p) => setPage(String(p))} />
             </>
           )}
         </CardContent>

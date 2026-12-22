@@ -1,13 +1,13 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { useEffect, useRef } from "react"
+import { useEffect, useRef, useState } from "react"
 
 import { useApi } from "@/lib/auth"
 import type { LiveStatus } from "@/lib/types"
 
-const ACTIVITY = ["ops-overview", "ops-merchants", "ops-merchant", "ops-root-cause",
+const ACTIVITY = ["live-metrics", "ops-context", "ops-overview", "ops-merchants", "ops-merchant", "ops-root-cause",
   "transactions", "recent-transactions", "transaction", "transaction-context", "filters",
   "data-status", "day-hours", "merchant-profile"]
-const DETECTION = ["ops-overview", "ops-merchants", "ops-merchant", "anomalies",
+const DETECTION = ["ops-context", "ops-overview", "ops-merchants", "ops-merchant", "anomalies",
   "triage", "network-incidents", "transaction-detection", "ops-root-cause",
   "ops-value-case", "merchant-brief", "detection-status", "alert-status"]
 
@@ -23,10 +23,84 @@ export function useLiveStatus(interval: number | false = false, enabled = true) 
   })
 }
 
-export function useLiveRefresh(interval: number | false) {
-  const query = useLiveStatus(interval)
+export function useLiveRefresh(interval: number | "live" | false) {
+  const api = useApi()
   const client = useQueryClient()
+  const [fallback, setFallback] = useState(false)
+  const isLive = interval === "live"
+  const query = useLiveStatus(isLive ? (fallback ? 2000 : false) : interval)
+
+  useEffect(() => {
+    if (!isLive) return
+    let request: AbortController | undefined
+    let retry: ReturnType<typeof setTimeout> | undefined
+    let failures = 0
+
+    const connect = async () => {
+      if (document.hidden) return
+      request = new AbortController()
+      const { signal } = request
+      let heartbeat: ReturnType<typeof setTimeout> | undefined
+      const resetHeartbeat = () => {
+        clearTimeout(heartbeat)
+        heartbeat = setTimeout(() => request?.abort("timeout"), 35_000)
+      }
+      try {
+        resetHeartbeat()
+        const response = await api.liveEvents(signal)
+        if (!response.body || !response.headers.get("Content-Type")?.includes("text/event-stream")) {
+          throw new Error("Live stream unavailable")
+        }
+        const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
+        let buffer = ""
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (signal.aborted) return
+          resetHeartbeat()
+          buffer += value
+          let boundary = buffer.indexOf("\n\n")
+          while (boundary !== -1) {
+            const line = buffer.slice(0, boundary)
+            buffer = buffer.slice(boundary + 2)
+            if (line.startsWith("data: ")) {
+              client.setQueryData<LiveStatus>(["live-status"], JSON.parse(line.slice(6)))
+              failures = 0
+              setFallback(false)
+            }
+            boundary = buffer.indexOf("\n\n")
+          }
+        }
+      } catch {
+        // Reconnect below. The shared API helper handles expired credentials.
+      } finally {
+        clearTimeout(heartbeat)
+      }
+      if (signal.aborted && signal.reason !== "timeout") return
+      request?.abort()
+      failures += 1
+      if (failures >= 2) setFallback(true)
+      retry = setTimeout(() => void connect(), Math.min(30_000, 1000 * 2 ** failures))
+    }
+
+    const stop = () => {
+      request?.abort()
+      clearTimeout(retry)
+    }
+    const visibility = () => {
+      stop()
+      if (!document.hidden) void connect()
+    }
+    document.addEventListener("visibilitychange", visibility)
+    void connect()
+    return () => {
+      stop()
+      document.removeEventListener("visibilitychange", visibility)
+    }
+  }, [api, client, isLive])
+
   const previous = useRef<LiveStatus | undefined>(undefined)
+  const queued = useRef(new Set<string>())
 
   useEffect(() => {
     const next = query.data
@@ -66,7 +140,24 @@ export function useLiveRefresh(interval: number | false) {
       keys.add("merchant-profile")
     }
     if (keys.size) {
-      void client.invalidateQueries({ predicate: ({ queryKey }) => keys.has(String(queryKey[0])) })
+      const cache = client.getQueryCache()
+      const waiting = cache.findAll({ type: "active", predicate: (q) => keys.has(String(q.queryKey[0])) })
+      const queuedHashes = queued.current
+      for (const active of waiting) {
+        if (active.state.fetchStatus === "fetching" && active.promise) {
+          if (queuedHashes.has(active.queryHash)) continue
+          queuedHashes.add(active.queryHash)
+          const refresh = () => {
+            queuedHashes.delete(active.queryHash)
+            if (cache.get(active.queryHash) === active && active.isActive()) {
+              void client.invalidateQueries({ queryKey: active.queryKey, exact: true }, { cancelRefetch: false })
+            }
+          }
+          void active.promise.then(refresh, refresh)
+        } else {
+          void client.invalidateQueries({ queryKey: active.queryKey, exact: true }, { cancelRefetch: false })
+        }
+      }
     }
   }, [client, query.data])
 }

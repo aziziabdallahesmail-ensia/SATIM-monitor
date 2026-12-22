@@ -111,11 +111,11 @@ export function downloadCsv(filename: string, rows: Record<string, unknown>[]) {
   URL.revokeObjectURL(url)
 }
 
-export function ExportButton({ onClick, disabled }: { onClick: () => void; disabled?: boolean }) {
+export function ExportButton({ onClick, disabled, label = "Export page" }: { onClick: () => void; disabled?: boolean; label?: string }) {
   return (
     <Button variant="outline" size="sm" onClick={onClick} disabled={disabled}>
       <DownloadIcon data-icon="inline-start" />
-      Export page
+      {label}
     </Button>
   )
 }

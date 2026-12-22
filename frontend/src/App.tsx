@@ -1,11 +1,9 @@
 import { LoaderIcon, MapIcon } from "lucide-react"
 import { createBrowserRouter, Link, Navigate, Outlet, RouterProvider, useLocation } from "react-router"
 
-import { AppShell } from "@/components/app-shell"
 import { EmptyState } from "@/components/states"
 import { Button } from "@/components/ui/button"
 import { useAuth } from "@/lib/auth"
-import { DashboardPage } from "@/pages/dashboard"
 import { LoginPage } from "@/pages/login"
 
 /** Every operator screen sits behind this guard. */
@@ -44,9 +42,9 @@ const router = createBrowserRouter([
     element: <RequireAuth />,
     children: [
       {
-        element: <AppShell />,
+        lazy: async () => ({ Component: (await import("@/components/app-shell")).AppShell }),
         children: [
-          { index: true, element: <DashboardPage /> },
+          { index: true, lazy: async () => ({ Component: (await import("@/pages/dashboard")).DashboardPage }) },
           { path: "merchants", lazy: async () => ({ Component: (await import("@/pages/merchants")).MerchantsPage }) },
           { path: "merchants/:merchantId", lazy: async () => ({ Component: (await import("@/pages/merchant-detail")).MerchantDetailPage }) },
           { path: "profiling", lazy: async () => ({ Component: (await import("@/pages/profiling")).ProfilingPage }) },

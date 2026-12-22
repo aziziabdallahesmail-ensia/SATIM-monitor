@@ -53,7 +53,7 @@ const STATE: Record<FreshnessState, { label: string; color: string; icon: React.
 const AUTO_KEY = "satim.auto-refresh"
 export const AUTO_REFRESH_OPTIONS = [
   { value: "0", label: "Off" },
-  { value: "2000", label: "Every 2 s" },
+  { value: "live", label: "Live" },
   { value: "30000", label: "Every 30 s" },
   { value: "60000", label: "Every minute" },
   { value: "300000", label: "Every 5 min" },
@@ -61,15 +61,16 @@ export const AUTO_REFRESH_OPTIONS = [
 
 function readAuto() {
   try {
-    return localStorage.getItem(AUTO_KEY) ?? "2000"
+    const stored = localStorage.getItem(AUTO_KEY)
+    return !stored || stored === "2000" ? "live" : stored
   } catch {
-    return "2000"
+    return "live"
   }
 }
 
 function useAutoRefresh() {
   const [interval, setIntervalValue] = React.useState(readAuto)
-  useLiveRefresh(Number(interval) || false)
+  useLiveRefresh(interval === "live" ? "live" : Number(interval) || false)
   React.useEffect(() => {
     try {
       localStorage.setItem(AUTO_KEY, interval)

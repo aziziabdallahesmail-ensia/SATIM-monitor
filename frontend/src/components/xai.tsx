@@ -157,7 +157,7 @@ export function ExpectedBreakdown({ breakdown }: { breakdown: DayXai["expected_b
 /** Day-by-day engine explainability for an anomaly episode. */
 export function EngineExplainability({ data, day, onDayChange }: { data: AnomalyXai; day: string; onDayChange: (day: string) => void }) {
   const current = data.days.find((d) => d.date === day) ?? data.days[0]
-  const x = current?.xai
+  const x = current?.xai && "shapley" in current.xai ? current.xai : null
   const threshold = data.thresholds?.open ?? null
   return (
     <section className="flex flex-col gap-4" aria-label="How the AI engine reached this decision">
