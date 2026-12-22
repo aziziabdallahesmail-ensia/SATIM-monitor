@@ -69,9 +69,9 @@ supplies episodes, forecasts, PDF anomaly figures and critical emails.
 
 `database` is the default results source. PostgreSQL supplies the dashboard's actual
 payment counts and values. Completed detection runs supply expected levels, health,
-anomaly episodes, network incidents, and run-specific explanations. The console
-polls `GET /live/status` every two seconds by default when visible and refreshes
-the affected panels when a worker publishes data. Its date filters remain in effect.
+anomaly episodes, network incidents, and run-specific explanations. The console uses an authenticated `GET /live/events` stream when visible and refreshes
+the affected panels when worker results change. If streaming fails, it polls
+`GET /live/status` every two seconds. Date filters remain in effect.
 
 The `insights` service publishes the latest seven-day quantile LightGBM forecasts
 and business root-cause explanations. It uses completed database runs and publishes
@@ -108,3 +108,5 @@ fresh processes in the same locked environment: identical decisions/episodes and
 `1e-9`. Official evaluation fixtures stay in disposable offline storage. Existing integration
 and opt-in CDC E2E tests remain required; set `TEST_DATABASE_URL` and `E2E_DATABASE_URL` to disposable
 databases, never the application database.
+
+See the [performance and rollout guide](performance.md) for worker settings and benchmark commands.

@@ -361,3 +361,5 @@ Your final deliverable combines your working platform with your unified test pre
 - **No hand-edited predictions or test hardcoding:** The IT evaluation team will re-run your backend pipeline on `X_test_transactions.csv` to verify it deterministically reproduces `y_pred_anomalies.csv` and your dashboard results.
 - **Official data only:** Do not substitute self-generated datasets.
 - **Operational anomalies, not fraud:** Never use "fraud" labels or wording anywhere in the platform.
+
+For database upgrades, live refresh configuration and benchmarks, see the [performance guide](docs/performance.md).

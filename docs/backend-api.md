@@ -166,6 +166,11 @@ is undefined. `previous_period` makes the comparison dates explicit.
 | `GET /anomalies/{id}/explanation` | Grounded EN/FR explanation of the episode's peak day; 404 if unknown |
 | `GET /model` | Selected model and held-out reference metrics; `submission: null` in live database mode |
 | `GET /live/status` | Authenticated polling state for payment processing, confirmed detection, the current intraday snapshot, supplemental insights, profiling and replay |
+| `GET /live/events` | Authenticated event stream. Each data frame carries the latest version stamps and processing state. Periodic comments keep an idle connection open. |
+| `GET /live/metrics` | Network-wide live payments per second, recent publication p95 in milliseconds and pending publications |
+| `GET /ops/context` | Resolved operational filter period and detection coverage |
+| `GET /ops/overview/summary` | Compact Overview with KPIs, activity, priorities and merchant health |
+| `GET /ops/merchants.csv` | Full matching merchant directory as CSV. Accepts the directory's search and health filters. |
 | `GET /detection/intraday` | Provisional merchant activity for the current Algiers or replay day, with observed counts, time-matched expectations, signal and freshness. Accepts the activity filters |
 | `GET /detection/status` | Detection heartbeat, pending work, target/completed cutoff, run UUID and reference review count |
 | `GET /transactions/{source_id}/detection` | Inclusion state and the completed merchant-day result, when evaluated |
