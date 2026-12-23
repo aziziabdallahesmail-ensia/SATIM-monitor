@@ -2084,6 +2084,8 @@ export interface components {
         };
         /** IntradayAssessment */
         IntradayAssessment: {
+            /** Baseline Source */
+            baseline_source?: ("recent_same_weekday" | "extended_same_weekday" | "recent_day_type") | null;
             /** Count */
             count: number;
             /** Declined */
@@ -2098,6 +2100,10 @@ export interface components {
             merchant_id: string;
             /** Reference Days */
             reference_days: number;
+            /** Reference End */
+            reference_end?: string | null;
+            /** Reference Start */
+            reference_start?: string | null;
             /** Signal */
             signal: ("DROP_VOLUME" | "SURGE_VOLUME" | "SPIKE_DECLINED") | null;
             /**

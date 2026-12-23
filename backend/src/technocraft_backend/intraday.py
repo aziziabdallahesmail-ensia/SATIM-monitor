@@ -12,20 +12,38 @@ from zoneinfo import ZoneInfo
 from psycopg.types.json import Jsonb
 
 from .db import Store
-from .ml.config import HOLIDAYS
+from .ml.config import HOLIDAYS, WEEKEND_DOW
 
 LOCAL_TIME = ZoneInfo("Africa/Algiers")
 MIN_REFERENCE_DAYS = 5
+MAX_REFERENCE_DAYS = 8
+RECENT_HISTORY_DAYS = 28
 TAIL_THRESHOLD = 0.01
 logger = logging.getLogger(__name__)
 
 
-def reference_dates(day):
+def reference_dates(day, *, weeks=MAX_REFERENCE_DAYS):
     return [
         candidate
-        for week in range(1, 9)
+        for week in range(1, weeks + 1)
         if (candidate := day - timedelta(weeks=week)).isoformat() not in HOLIDAYS
     ]
+
+
+def reference_windows(day):
+    if day.isoformat() in HOLIDAYS:
+        return {}
+    weekend = day.weekday() in WEEKEND_DOW
+    return {
+        "recent_same_weekday": reference_dates(day),
+        "extended_same_weekday": reference_dates(day, weeks=16),
+        "recent_day_type": [
+            candidate
+            for offset in range(1, RECENT_HISTORY_DAYS + 1)
+            if (candidate := day - timedelta(days=offset)).isoformat() not in HOLIDAYS
+            and (candidate.weekday() in WEEKEND_DOW) == weekend
+        ],
+    }
 
 
 def assess(count, declined, reference):
@@ -63,7 +81,7 @@ def assess(count, declined, reference):
     }
 
 
-def score_merchants(rows, day, reference_days, excluded):
+def score_merchants(rows, day, windows, excluded, recent_live):
     merchants = defaultdict(dict)
     categories = {}
     for row in sorted(rows, key=lambda row: row["day"]):
@@ -71,22 +89,48 @@ def score_merchants(rows, day, reference_days, excluded):
         merchants[merchant][row["day"]] = (row["n"], row["declined"])
         categories[merchant] = row["category"]
     items = []
+    primary_days = set(windows.get("recent_same_weekday", ())) | {day}
     for merchant, days in sorted(merchants.items()):
+        primary_observations = days.keys() & primary_days
+        if not primary_observations and merchant not in recent_live:
+            continue
         first_seen = min(days)
-        comparable = [
-            days.get(reference, (0, 0))
-            for reference in reference_days
-            if first_seen <= reference and (merchant, reference) not in excluded
-        ]
+        reference_days = []
+        baseline = {}
+        for source, dates in windows.items():
+            if source == "recent_same_weekday":
+                earliest = min(primary_observations, default=day)
+            elif merchant in recent_live:
+                earliest = first_seen
+            else:
+                break
+            comparable = [
+                reference
+                for reference in dates
+                if earliest <= reference and (merchant, reference) not in excluded
+            ][:MAX_REFERENCE_DAYS]
+            if len(comparable) >= MIN_REFERENCE_DAYS:
+                reference_days = comparable
+                baseline = {
+                    "baseline_source": source,
+                    "reference_start": comparable[-1].isoformat(),
+                    "reference_end": comparable[0].isoformat(),
+                }
+                break
+            if len(comparable) > len(reference_days):
+                reference_days = comparable
         count, declined = days.get(day, (0, 0))
-        result = assess(count, declined, comparable)
+        result = assess(
+            count, declined, [days.get(reference, (0, 0)) for reference in reference_days]
+        )
         items.append(
             {
                 "merchant_id": merchant,
                 "merchant_category": categories[merchant],
                 "count": count,
                 "declined": declined,
-                "reference_days": len(comparable),
+                "reference_days": len(reference_days),
+                **baseline,
                 **result,
             }
         )
@@ -117,19 +161,25 @@ def ingestion_ready(conn, settings, through):
 
 def snapshot_inputs(conn, version, through, *, use_aggregates=True):
     day = through.date()
-    prior = reference_dates(day) if day.isoformat() not in HOLIDAYS else []
+    windows = reference_windows(day)
+    prior = sorted({date for window in windows.values() for date in window})
     # A reference day needs published network activity and a complete processing ledger.
     covered = conn.execute(
-        "select distinct c.transaction_day as day from pipeline.cleaned_transactions c "
-        "where c.version=%s and c.published_at is not null and c.source_split<>'test' "
-        "and c.transaction_day=any(%s) and not exists("
+        "select candidate.day from unnest(%s::date[]) as candidate(day) where exists("
+        "select 1 from pipeline.cleaned_transactions c where c.version=%s "
+        "and c.transaction_day=candidate.day and c.published_at is not null "
+        "and c.source_split<>'test') and not exists("
         "select 1 from public.training_transactions t left join pipeline.transaction_results r "
-        "on r.source_id=t.id and r.version=c.version "
-        "where t.transaction_day=c.transaction_day and t.source_split<>'test' "
+        "on r.source_id=t.id and r.version=%s "
+        "where t.transaction_day=candidate.day and t.source_split<>'test' "
         "and (r.source_id is null or r.state='pending'))",
-        (version, prior),
+        (prior, version, version),
     ).fetchall()
-    days = [row["day"] for row in covered]
+    days = {row["day"] for row in covered}
+    windows = {
+        source: [date for date in dates if date in days] for source, dates in windows.items()
+    }
+    days = sorted(days)
     if use_aggregates:
         minute = through.hour * 60 + through.minute
         rows = conn.execute(
@@ -137,7 +187,8 @@ def snapshot_inputs(conn, version, through, *, use_aggregates=True):
                       coalesce(sum(payments) filter (where minute<%s),0)::int as n,
                       coalesce(sum(declined) filter (where minute<%s),0)::int as declined
                from pipeline.published_payment_minutes where version=%s and payments>0
-               and (day=any(%s) or (day=%s and source_split='live' and minute<%s))
+               and ((day=any(%s) and source_split<>'test')
+                    or (day=%s and source_split='live' and minute<%s))
                group by merchant_id,day""",
             (minute, minute, version, days, day, minute),
         ).fetchall()
@@ -165,7 +216,26 @@ def snapshot_inputs(conn, version, through, *, use_aggregates=True):
         "and state='completed' order by completed_at desc,id desc limit 1)",
         (days, days, version),
     ).fetchall()
-    return rows, days, {(row["merchant_id"], row["day"]) for row in excluded}
+    recent_live = conn.execute(
+        "select merchant_id from unnest(%s::text[]) as candidate(merchant_id) where exists("
+        "select 1 from pipeline.cleaned_transactions c where c.version=%s "
+        "and c.merchant_id=candidate.merchant_id and c.source_split='live' "
+        "and c.transaction_day between %s and %s and c.event_timestamp<%s "
+        "and c.published_at is not null)",
+        (
+            sorted({row["merchant_id"] for row in rows}),
+            version,
+            day - timedelta(days=RECENT_HISTORY_DAYS),
+            day,
+            through,
+        ),
+    ).fetchall()
+    return (
+        rows,
+        windows,
+        {(row["merchant_id"], row["day"]) for row in excluded},
+        {row["merchant_id"] for row in recent_live},
+    )
 
 
 def publish_snapshot(store, settings, now=None):
@@ -182,10 +252,10 @@ def publish_snapshot(store, settings, now=None):
         ready = bool(settings.simulation_id) or ingestion_ready(conn, settings, through)
         items = []
         if ready:
-            rows, days, excluded = snapshot_inputs(
+            rows, windows, excluded, recent_live = snapshot_inputs(
                 conn, settings.version, through, use_aggregates=settings.use_incremental_aggregates
             )
-            items = score_merchants(rows, through.date(), days, excluded)
+            items = score_merchants(rows, through.date(), windows, excluded, recent_live)
         conn.execute(
             "insert into pipeline.intraday_snapshots "
             "(version,id,day,evaluated_through,state,items) values (%s,%s,%s,%s,%s,%s) "

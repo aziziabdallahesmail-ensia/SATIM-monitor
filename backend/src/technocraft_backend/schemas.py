@@ -316,6 +316,11 @@ class IntradayAssessment(Schema):
     count: int
     declined: int
     reference_days: int
+    baseline_source: (
+        Literal["recent_same_weekday", "extended_same_weekday", "recent_day_type"] | None
+    ) = None
+    reference_start: date | None = None
+    reference_end: date | None = None
     expected_count: float | None = None
     expected_rejection_rate: float | None = None
 

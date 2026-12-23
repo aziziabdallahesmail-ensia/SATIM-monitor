@@ -55,10 +55,15 @@ the existing training rules; this favors fidelity over incremental training effi
 ## Intraday predictions
 
 The `intraday` Compose service checks published, deduplicated live payments every minute.
-It compares the elapsed Algiers day with the same clock window on up to eight prior
-matching weekdays. It skips known anomalies, configured holidays and reference days
-with incomplete ingestion or no network activity. A merchant needs five comparable
-days. Volume drop, volume surge and rejection spike signals are provisional and can
+It compares payments through the same Algiers clock minute on up to eight prior
+dates. It first uses the previous eight occurrences of the same weekday. If fewer
+than five qualify, it looks back up to 16 weeks for the same weekday. It then
+tries the previous 28 closed days, matching Algerian workdays (Sunday–Thursday)
+or weekends (Friday–Saturday). Both fallbacks require recent published live activity
+for that merchant and at least five reference dates. The scorer skips known anomalies,
+configured holidays and dates with incomplete ingestion or no network activity.
+The console shows the reference source, date range and day count for scored warnings.
+Volume drop, volume surge and rejection spike signals are provisional and can
 change on the next check. An idle merchant can still be evaluated as time advances.
 
 If the connector or feature worker falls behind, the dashboard shows an ingestion

@@ -20,7 +20,7 @@ export function NetworkExpected({ data }: { data: OverviewSummary }) {
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
         {hourly
-          ? <p className="text-xs text-muted-foreground">The latest hour may be incomplete. The reference uses {hourly.reference_days} comparable weekdays.</p>
+          ? <p className="text-xs text-muted-foreground">The latest hour may be incomplete. This chart compares {hourly.reference_days} recent matching weekdays.</p>
           : <ExpectedLegend flaggedLabel="3+ merchants flagged" />}
         <ExpectedChart
           className="h-64 w-full"

@@ -3,7 +3,7 @@
 React 19 + TypeScript + Vite single-page app, built with shadcn/ui (Base UI, `base-nova` preset), TanStack Query, React Router and Recharts.
 The console only displays data computed by the FastAPI backend. It calls the backend through a same-origin `/api` prefix.
 
-See the [root README](../README.md) for the full stack, features and screens.
+See the [developer guide](../dev.md) for full-stack setup and the [project showcase](../README.md) for the operator workflow.
 
 ## Development (hot reload)
 

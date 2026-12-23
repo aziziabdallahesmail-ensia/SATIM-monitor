@@ -6,13 +6,27 @@ import { StaleBanner } from "@/components/states"
 import { Badge } from "@/components/ui/badge"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { useApi } from "@/lib/auth"
-import { fmtDateTime, fmtInt, fmtPercent } from "@/lib/format"
+import { fmtDate, fmtDateTime, fmtInt, fmtPercent } from "@/lib/format"
 import type { ActivityFilters, IntradayAssessment, IntradaySnapshot } from "@/lib/types"
 
 const SIGNALS = {
   DROP_VOLUME: "Unusual drop in volume",
   SURGE_VOLUME: "Unusual surge in volume",
   SPIKE_DECLINED: "Unusual rejection rate",
+}
+
+const BASELINES = {
+  recent_same_weekday: "Recent matching weekdays",
+  extended_same_weekday: "Older matching weekdays",
+  recent_day_type: "Recent workdays or weekend days",
+}
+
+function baseline(item: IntradayAssessment) {
+  const count = `${fmtInt(item.reference_days)} comparable days`
+  if (!item.baseline_source || !item.reference_start || !item.reference_end) {
+    return count
+  }
+  return `${BASELINES[item.baseline_source]} · ${count} · ${fmtDate(item.reference_start)}–${fmtDate(item.reference_end)}`
 }
 
 function observation(item: IntradayAssessment) {
@@ -49,6 +63,7 @@ export function IntradayReadout({ data }: { data: IntradaySnapshot }) {
               ? "Insufficient history" : "No unusual activity so far"}
           </p>
           <p className="text-muted-foreground">{observation(item)}</p>
+          {item.state === "scored" && <p className="text-muted-foreground">{baseline(item)}</p>}
         </>
       )}
       {!item && !status && <p className="text-muted-foreground">No assessment for this merchant yet.</p>}
@@ -102,7 +117,7 @@ export function IntradayPanel({ filters }: { filters: ActivityFilters }) {
                 {item.merchant_category && <span className="text-muted-foreground">{item.merchant_category}</span>}
                 <span>{item.signal && SIGNALS[item.signal]}</span>
                 <span className="text-muted-foreground">
-                  {observation(item)} · {item.reference_days} comparable days
+                  {observation(item)} · {baseline(item)}
                 </span>
               </li>
             ))}

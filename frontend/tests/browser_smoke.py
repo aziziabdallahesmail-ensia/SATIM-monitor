@@ -164,6 +164,9 @@ class Handler(SimpleHTTPRequestHandler):
                         "count": 1,
                         "declined": 0,
                         "reference_days": 6,
+                        "baseline_source": "extended_same_weekday",
+                        "reference_start": "2026-09-07",
+                        "reference_end": "2026-10-12",
                         "expected_count": 30,
                         "expected_rejection_rate": 0,
                     }
@@ -272,6 +275,7 @@ with tempfile.TemporaryDirectory(
             assert "12:00:00 (Algiers)" in rendered
             assert "All quiet" not in rendered
             assert "1 provisional warning" in rendered
+            assert "Older matching weekdays · 6 comparable days" in rendered
             assert (
                 call(
                     "Runtime.evaluate",

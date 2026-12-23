@@ -26,8 +26,9 @@ when present, and never appear in product responses.
 
 SQLModel mappings do not create or alter tables at application startup. Run the
 existing setup/bootstrap process to install the schema and two monitoring indexes,
-then fit, initialize Feast, and backfill as described in the README. Rerunning setup
-on an existing installation adds the indexes without rewriting source records.
+then fit, initialize Feast, and backfill as described in the
+[developer guide](../dev.md#start-the-local-stack). Rerunning setup on an existing
+installation adds the indexes without rewriting source records.
 
 Every monitoring request uses one PostgreSQL read-only, repeatable-read transaction
 so its totals, comparison, and page agree even while inserts are ingested. Queries
@@ -45,7 +46,7 @@ Host-side uv commands use the four PostgreSQL URLs in `.env` pointing to
 `127.0.0.1:55432/technocraft`. Compose overrides those with `DOCKER_DATABASE_URL`,
 which uses `postgres:5432/technocraft`. All connection passwords match
 `POSTGRES_PASSWORD`. Local connections use `sslmode=disable` and loopback/private
-Docker networking. Optional port overrides are documented in the README.
+Docker networking. See the [developer guide](../dev.md#start-the-local-stack) for port overrides.
 
 SQLModel preserves libpq connection options, uses a bounded pool of two connections
 plus two overflow connections, and disables prepared statements for optional
@@ -243,7 +244,9 @@ pending source revisions, latest successful run and completed calendar cutoff.
 
 ## Run and verify
 
-Use the README's setup/backfill commands first, then:
+Start the services and let the initial backfill finish as described in the
+[developer guide](../dev.md#start-the-local-stack). To run the API on the host,
+stop the container with `docker compose stop backend`, then run:
 
 ```bash
 cd backend && uv run --env-file ../.env technocraft serve

@@ -234,17 +234,7 @@ export interface DetectionStatus {
   reference_update_required: number
 }
 
-export interface IntradayAssessment {
-  merchant_id: string
-  merchant_category: string | null
-  state: "scored" | "insufficient_history"
-  signal: "DROP_VOLUME" | "SURGE_VOLUME" | "SPIKE_DECLINED" | null
-  count: number
-  declined: number
-  reference_days: number
-  expected_count: number | null
-  expected_rejection_rate: number | null
-}
+export type IntradayAssessment = components["schemas"]["IntradayAssessment"]
 
 export interface IntradayStatus {
   id?: string | null
